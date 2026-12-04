@@ -30,6 +30,9 @@ struct TerminalTab: Identifiable, Hashable {
     /// The chat's name as this tab last took it from the sidebar, so a new
     /// name can replace it without touching what else the title carries.
     var chatName: String? = nil
+    /// The launch profile (see `LaunchProfiles`) this conversation runs with;
+    /// nil for the default one.
+    var launchProfile: String? = nil
 
     /// The Claude conversation this tab is — resumed, or started here with a
     /// session id we picked ourselves. Nil for shells and one-shot commands.
@@ -107,6 +110,7 @@ final class TabsModel: ObservableObject {
         var profile: String?
         var pinnedToSignedIn: Bool
         var isActive: Bool
+        var launchProfile: String?
     }
 
     /// Only conversations come back: a shell, a diff or a login tab has
@@ -117,7 +121,8 @@ final class TabsModel: ObservableObject {
                   tab.isChat, let session = tab.sessionID else { return nil }
             return SavedTab(title: tab.chatName ?? tab.title, cwd: tab.cwd, sessionID: session,
                             isCursor: tab.isCursor, profile: tab.profile,
-                            pinnedToSignedIn: tab.pinnedToSignedIn, isActive: id == activeTabID)
+                            pinnedToSignedIn: tab.pinnedToSignedIn, isActive: id == activeTabID,
+                            launchProfile: tab.launchProfile)
         }
         if let data = try? JSONEncoder().encode(saved) {
             UserDefaults.standard.set(data, forKey: Self.savedTabsKey)
@@ -144,7 +149,7 @@ final class TabsModel: ObservableObject {
                 tab = TerminalTab(id: Self.tabID(session: entry.sessionID, profile: profile),
                                   title: entry.title, cwd: entry.cwd, kind: .resume(entry.sessionID),
                                   profile: entry.profile, pinnedToSignedIn: entry.pinnedToSignedIn,
-                                  chatName: entry.title)
+                                  chatName: entry.title, launchProfile: entry.launchProfile)
             }
             guard !tabs.contains(where: { $0.id == tab.id }) else { continue }
             append(tab)
@@ -177,8 +182,22 @@ final class TabsModel: ObservableObject {
         tabs.first { $0.sessionID == id }
     }
 
-    func openSession(_ session: ClaudeSession, profile: String? = nil, signedIn: Bool = false) {
+    func openSession(_ session: ClaudeSession, profile: String? = nil, signedIn: Bool = false,
+                     launch: String? = nil) {
         if session.isCursor { return openCursorChat(session) }
+        if let launch {
+            LaunchProfiles.remember(launch, for: session.id)
+            // Already open: the same conversation, restarted with the
+            // command picked for it.
+            if let open = tab(forSessionID: session.id),
+               let index = tabs.firstIndex(where: { $0.id == open.id }) {
+                if tabs[index].launchProfile != launch {
+                    tabs[index].launchProfile = launch
+                    TerminalManager.shared.relaunch(tabs[index])
+                }
+                return show(open.id)
+            }
+        }
         // Same session under another account is a separate tab, not a clash.
         let id = Self.tabID(session: session.id, profile: signedIn ? "signed-in" : profile)
         if tabs.contains(where: { $0.id == id }) {
@@ -201,7 +220,8 @@ final class TabsModel: ObservableObject {
             kind: .resume(session.id),
             profile: profile,
             pinnedToSignedIn: signedIn,
-            chatName: session.title
+            chatName: session.title,
+            launchProfile: launch ?? LaunchProfiles.remembered(for: session.id)
         ))
     }
 
@@ -211,17 +231,19 @@ final class TabsModel: ObservableObject {
     /// sidebar row are the same session from the first moment — the status dot
     /// lights up as soon as the row appears, and clicking it comes back here
     /// instead of resuming the chat a second time.
-    func openNewSession(cwd: String? = nil, profile: String? = nil) {
+    func openNewSession(cwd: String? = nil, profile: String? = nil, launch: String? = nil) {
         let folder = cwd ?? currentFolder
         let name = Self.folderName(folder)
         let sessionID = UUID().uuidString.lowercased()
+        if let launch { LaunchProfiles.remember(launch, for: sessionID) }
         append(TerminalTab(
             id: Self.tabID(session: sessionID, profile: profile),
             title: profile.map { "\(name) · \(Self.shortLabel($0))" } ?? "New session · \(name)",
             cwd: folder,
             kind: .newSession(sessionID),
             profile: profile,
-            hasProvisionalTitle: true
+            hasProvisionalTitle: true,
+            launchProfile: launch
         ))
     }
 

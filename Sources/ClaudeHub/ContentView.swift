@@ -20,6 +20,9 @@ struct ContentView: View {
     /// Watched only so the list redraws when View → Ignored Folders… saves;
     /// the filter itself asks `SessionStore.isHidden`.
     @AppStorage(IgnoredFolders.key) private var ignoredFolders = IgnoredFolders.defaultsText
+    /// Watched so the "… With" menus follow Claude → Edit Launch Commands….
+    @AppStorage(LaunchProfiles.key) private var launchProfilesText = ""
+    @AppStorage(LaunchProfiles.defaultKey) private var defaultLaunchProfile = ""
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var pendingDeletion: [ClaudeSession] = []
     @State private var deletionScope = ""
@@ -1004,9 +1007,20 @@ struct ContentView: View {
 
     // MARK: - Starting sessions
 
-    private func newSession(in folder: String? = nil) {
-        tabs.openNewSession(cwd: folder)
+    private func newSession(in folder: String? = nil, launch: String? = nil) {
+        tabs.openNewSession(cwd: folder, launch: launch)
         store.refreshSoon()
+    }
+
+    /// The launch profiles, when there is a choice to make.
+    private var launchChoices: [LaunchProfile] {
+        _ = launchProfilesText; _ = defaultLaunchProfile
+        let all = LaunchProfiles.all
+        return all.count > 1 ? all : []
+    }
+
+    private func launchLabel(_ profile: LaunchProfile) -> String {
+        profile.name == LaunchProfiles.defaultProfile?.name ? "\(profile.name) (default)" : profile.name
     }
 
     /// ⇧⌘N — pick any folder on disk, no existing session needed.
@@ -1054,6 +1068,14 @@ struct ContentView: View {
                 // once a saved account is the active one.
                 Button(accounts.current.map { "\($0.email) (signed in)" } ?? "Signed-in account") {
                     tabs.openSession(session, signedIn: true)
+                }
+            }
+            Divider()
+        }
+        if !session.isCursor, !launchChoices.isEmpty {
+            Menu("Resume With") {
+                ForEach(launchChoices) { profile in
+                    Button(launchLabel(profile)) { tabs.openSession(session, launch: profile.name) }
                 }
             }
             Divider()
@@ -1122,6 +1144,13 @@ struct ContentView: View {
     @ViewBuilder
     private func projectMenu(_ project: ClaudeProject, subtree: [ClaudeSession]) -> some View {
         Button("New Session in This Project") { newSession(in: project.path) }
+        if !launchChoices.isEmpty {
+            Menu("New Session With") {
+                ForEach(launchChoices) { profile in
+                    Button(launchLabel(profile)) { newSession(in: project.path, launch: profile.name) }
+                }
+            }
+        }
         if CursorAgent.isInstalled {
             Button("New Cursor Chat in This Project") { newCursorChat(in: project.path) }
         }
@@ -1707,6 +1736,9 @@ private struct TabChip: View {
                 Button("Open Beside") { splitOff() }
             }
             Text(fellBackFrom.map { "Wanted \($0) — running on the signed-in account" } ?? runsAs)
+            if tab.isConversation, let launch = LaunchProfiles.resolve(tab.launchProfile) {
+                Text("Launch command: \(launch.name)")
+            }
             Button(tab.isConversation
                    ? "Restart as \(accountLabel)"
                    : "Restart Tab") { restart() }
@@ -1735,6 +1767,17 @@ private struct TabChip: View {
                 Image(systemName: "cursorarrow")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
+            }
+            // Says this conversation runs on something other than the default
+            // launch command — another model, most likely.
+            if tab.isConversation, let launch = LaunchProfiles.named(tab.launchProfile),
+               launch.name != LaunchProfiles.defaultProfile?.name {
+                Text(launch.badge)
+                    .font(.system(size: 8, weight: .bold))
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
+                    .help("Runs with \(launch.name): \(launch.command)")
             }
             if let number {
                 Text("#\(number)")

@@ -492,14 +492,14 @@ final class TerminalManager: NSObject, ObservableObject {
 
         switch tab.kind {
         case .resume(let sessionID):
-            start(view, envArray, launchLine("--resume", sessionID), in: tab.cwd)
+            start(view, envArray, launchLine("--resume", sessionID, profile: tab.launchProfile), in: tab.cwd)
         case .newSession(let sessionID):
             // ⌘N — a fresh Claude session in the tab's folder, under the id the
             // tab was opened with, so the sidebar row and this tab are the same
             // session from the start. Restarting a tab that already has a
             // transcript resumes it: --session-id refuses an id that is taken.
             let flag = Self.transcriptExists(sessionID) ? "--resume" : "--session-id"
-            start(view, envArray, launchLine(flag, sessionID), in: tab.cwd)
+            start(view, envArray, launchLine(flag, sessionID, profile: tab.launchProfile), in: tab.cwd)
         case .command(let args):
             // `claude auth login`, `auth logout` — the shell stays afterwards so
             // the result is still readable instead of the tab dropping dead.
@@ -557,15 +557,20 @@ final class TerminalManager: NSObject, ObservableObject {
             .first { fm.fileExists(atPath: $0.path) }
     }
 
-    /// A login shell gives `claude` the same PATH the user's terminal has.
-    /// Claude menu → Launch Command…: what conversations run instead of the
-    /// `claude` binary — typically a shell function from ~/.shrc that sets up
-    /// the environment and then calls `claude "$@"`. Empty means `claude`.
+    /// The single Launch Command from before there were profiles; read once
+    /// to seed them (see `LaunchProfiles`).
     static let launchCommandKey = "claudeLaunchCommand"
 
+    /// What new conversations run by default instead of the `claude` binary —
+    /// the default launch profile's command. Empty means `claude`.
     static var launchCommand: String {
-        (UserDefaults.standard.string(forKey: launchCommandKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        command(of: LaunchProfiles.defaultProfile)
+    }
+
+    /// A profile's command, empty when it is plain `claude`.
+    static func command(of profile: LaunchProfile?) -> String {
+        let command = (profile?.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return command == "claude" ? "" : command
     }
 
     /// The shell line that starts a conversation with `flag` (`--resume` or
@@ -575,9 +580,9 @@ final class TerminalManager: NSObject, ObservableObject {
     /// ~/.shrc has been read — this shell is a login shell, not an
     /// interactive one, so ~/.zshrc never sources it — and a function
     /// cannot be `exec`ed, so it runs as a child of the shell instead.
-    func launchLine(_ flag: String, _ sessionID: String) -> String {
+    func launchLine(_ flag: String, _ sessionID: String, profile: String? = nil) -> String {
         let args = "\(flag) \(ClaudeSession.shellQuote(sessionID))"
-        let custom = Self.launchCommand
+        let custom = Self.command(of: LaunchProfiles.resolve(profile))
         guard !custom.isEmpty else {
             return "exec \(ClaudeSession.shellQuote(claudePath)) \(args)"
         }

@@ -17,7 +17,8 @@ enum ITerm2 {
         DispatchQueue.global(qos: .userInitiated).async {
             let tty = liveTTY(of: session.id)
             // iTerm2's shell is interactive and has read ~/.shrc already.
-            let custom = TerminalManager.launchCommand
+            let custom = TerminalManager.command(
+                of: LaunchProfiles.resolve(LaunchProfiles.remembered(for: session.id)))
             let claude = custom.isEmpty ? "claude" : custom
             let command = "cd \(ClaudeSession.shellQuote(session.cwd)) && \(claude) --resume \(ClaudeSession.shellQuote(session.id))"
             let error = run(script(focusing: tty, orRunning: command))

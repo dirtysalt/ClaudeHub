@@ -75,6 +75,9 @@ struct ClaudeHubApp: App {
     @AppStorage("showChangesInSidebar") private var showChanges = false
     @AppStorage(DroppableTerminalView.copyOnSelectKey) private var copyOnSelect = true
     @AppStorage(TabsModel.reopenTabsKey) private var reopenTabs = true
+    // Both watched so the Launch With menu follows edits and choices.
+    @AppStorage(LaunchProfiles.key) private var launchProfilesText = ""
+    @AppStorage(LaunchProfiles.defaultKey) private var defaultLaunchProfile = ""
     @AppStorage(SidebarOrder.key) private var sidebarOrder = SidebarOrder.fixed.rawValue
     @AppStorage(DarkTerminalScheme.key) private var darkScheme = DarkTerminalScheme.vsCode.rawValue
     @AppStorage(LightTerminalScheme.key) private var lightScheme = LightTerminalScheme.white.rawValue
@@ -202,7 +205,16 @@ struct ClaudeHubApp: App {
 
                 Divider()
 
-                Button("Launch Command…") { LaunchCommandPrompt.show() }
+                Picker("Launch With", selection: Binding(
+                    get: { _ = launchProfilesText; _ = defaultLaunchProfile
+                           return LaunchProfiles.defaultProfile?.name ?? "" },
+                    set: { defaultLaunchProfile = $0 }
+                )) {
+                    ForEach(LaunchProfiles.all) { profile in
+                        Text(profile.name).tag(profile.name)
+                    }
+                }
+                Button("Edit Launch Commands…") { LaunchProfiles.prompt() }
 
                 Divider()
 
@@ -331,27 +343,3 @@ enum AppRestart {
     }
 }
 
-/// Claude → Launch Command…: asks for the command conversations start with.
-enum LaunchCommandPrompt {
-    static func show() {
-        let alert = NSAlert()
-        alert.messageText = "Launch Command"
-        alert.informativeText = """
-        What new and resumed conversations run instead of `claude`, e.g. a \
-        shell function from ~/.shrc such as run-celerdata-claude. It is \
-        called with --resume <id> or --session-id <id> appended, so it should \
-        pass its arguments on to claude ("$@"). Leave empty for plain claude. \
-        Applies to tabs opened or restarted from now on.
-        """
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.stringValue = TerminalManager.launchCommand
-        field.placeholderString = "claude"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        UserDefaults.standard.set(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  forKey: TerminalManager.launchCommandKey)
-    }
-}
