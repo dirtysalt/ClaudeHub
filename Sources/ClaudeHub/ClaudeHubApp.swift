@@ -165,6 +165,7 @@ struct ClaudeHubApp: App {
                 Toggle("Show Changes in Sidebar", isOn: $showChanges)
                 Toggle("Copy on Select", isOn: $copyOnSelect)
                 Toggle("Reopen Tabs at Launch", isOn: $reopenTabs)
+                Button("Ignored Folders…") { IgnoredFolders.prompt() }
                 Picker("Sidebar Order", selection: $sidebarOrder) {
                     Text("Fixed (folders A–Z, sessions by start)").tag(SidebarOrder.fixed.rawValue)
                     Text("Recent Activity First").tag(SidebarOrder.recent.rawValue)

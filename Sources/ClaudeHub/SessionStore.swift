@@ -107,6 +107,15 @@ final class SessionStore: ObservableObject {
         UserDefaults.standard.set(Array(hiddenSessionIDs), forKey: "hiddenSessionIDs")
     }
 
+    /// Whether the sidebar leaves this session out: hidden by hand, or
+    /// started in a folder the View menu ignores (see `IgnoredFolders`).
+    func isHidden(_ session: ClaudeSession) -> Bool {
+        hiddenSessionIDs.contains(session.id)
+            || IgnoredFolders.matches(session.cwd,
+                                      in: UserDefaults.standard.string(forKey: IgnoredFolders.key)
+                                          ?? IgnoredFolders.defaultsText)
+    }
+
     // MARK: - Folding
 
     /// Projects folded shut in the sidebar, by path. Remembered across launches.

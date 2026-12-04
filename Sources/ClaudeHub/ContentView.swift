@@ -17,6 +17,9 @@ struct ContentView: View {
     @State private var showMCPManager = false
     @State private var showQuickSwitcher = false
     @State private var showHiddenSessions = false
+    /// Watched only so the list redraws when View → Ignored Folders… saves;
+    /// the filter itself asks `SessionStore.isHidden`.
+    @AppStorage(IgnoredFolders.key) private var ignoredFolders = IgnoredFolders.defaultsText
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var pendingDeletion: [ClaudeSession] = []
     @State private var deletionScope = ""
@@ -44,6 +47,14 @@ struct ContentView: View {
     /// View → Show Changes in Sidebar. Off by default.
     @AppStorage("showChangesInSidebar") private var showChanges = false
 
+    /// Sessions the sidebar leaves out right now — hidden by hand or by an
+    /// ignored folder — for the eye button.
+    private var hiddenSessionCount: Int {
+        store.projects.reduce(0) { count, project in
+            count + project.sessions.filter(store.isHidden).count
+        }
+    }
+
     private var filteredProjects: [ClaudeProject] {
         let fixed = SidebarOrder(rawValue: sidebarOrder) != .recent
         // The store hands projects and sessions over newest activity first.
@@ -55,7 +66,7 @@ struct ContentView: View {
         let visible: [ClaudeProject] = projects.compactMap { project in
             var copy = project
             let sessions = project.sessions.filter {
-                showHiddenSessions || !store.hiddenSessionIDs.contains($0.id)
+                showHiddenSessions || !store.isHidden($0)
             }
             copy.sessions = store.ordered(fixed
                 ? sessions.sorted { ($0.startedAt ?? $0.lastActivity) > ($1.startedAt ?? $1.lastActivity) }
@@ -585,7 +596,7 @@ struct ContentView: View {
                     .help(updates.errorMessage
                           ?? "Update to ClaudeHub \(version) — downloads, installs, and relaunches")
                 }
-                if !store.hiddenSessionIDs.isEmpty {
+                if hiddenSessionCount > 0 {
                     Button {
                         showHiddenSessions.toggle()
                     } label: {
@@ -594,8 +605,8 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderless)
                     .help(showHiddenSessions
-                          ? "Hide the \(store.hiddenSessionIDs.count) hidden sessions again"
-                          : "Show \(store.hiddenSessionIDs.count) hidden sessions")
+                          ? "Hide the \(hiddenSessionCount) hidden sessions again"
+                          : "Show \(hiddenSessionCount) hidden sessions")
                 }
             }
                 .padding(.horizontal, 12)
@@ -622,7 +633,7 @@ struct ContentView: View {
             QuickSwitcherView(
                 tabs: tabs,
                 sessions: store.projects.flatMap(\.sessions)
-                    .filter { !store.hiddenSessionIDs.contains($0.id) }
+                    .filter { !store.isHidden($0) }
             ) { showQuickSwitcher = false }
         }
     }
