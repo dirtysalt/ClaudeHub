@@ -2069,8 +2069,16 @@ private struct SessionRow: View {
                 .frame(width: 16)
                 .padding(.leading, 12)
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.title)
-                    .lineLimit(1)
+                // The id after the name, because sessions started in the same
+                // worktree share the name its branch gave them.
+                HStack(spacing: 4) {
+                    Text(session.title)
+                        .lineLimit(1)
+                    Text("@\(session.id.prefix(8))")
+                        .font(.system(size: 9).monospaced())
+                        .foregroundStyle(.tertiary)
+                        .fixedSize()
+                }
                 Text(session.lastActivity, format: .relative(presentation: .named))
                     .font(.caption)
                     .foregroundStyle(.secondary)
