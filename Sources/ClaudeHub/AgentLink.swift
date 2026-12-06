@@ -80,9 +80,13 @@ enum ClaudeTranscript {
 
     /// Appends to an existing transcript (or starts one), chaining `parentUuid`
     /// off whatever is already there.
+    ///
+    /// Appending is not enough to make the turns visible: Claude Code resumes
+    /// from the leaf recorded in the file's last `last-prompt` line, not from
+    /// the last message in the file, so that pointer is moved too.
     @discardableResult
-    static func append(_ turns: [TranscriptTurn], to url: URL, sessionID: String, cwd: String) -> Int {
-        guard !turns.isEmpty else { return 0 }
+    static func append(_ turns: [TranscriptTurn], to url: URL, sessionID: String, cwd: String) -> String? {
+        guard !turns.isEmpty else { return nil }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         var parent = lastUUID(of: url)
@@ -113,7 +117,7 @@ enum ClaudeTranscript {
                   let line = String(data: data, encoding: .utf8) else { continue }
             lines.append(line)
         }
-        guard !lines.isEmpty else { return 0 }
+        guard !lines.isEmpty else { return nil }
         let text = lines.joined(separator: "\n") + "\n"
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()
@@ -122,7 +126,39 @@ enum ClaudeTranscript {
         } else {
             try? text.write(to: url, atomically: true, encoding: .utf8)
         }
-        return lines.count
+        if let last = parent { moveLeaf(to: last, in: url, sessionID: sessionID) }
+        return parent
+    }
+
+    /// Points the session's leaf at what was just appended, so the next
+    /// `--resume` continues from there instead of the branch it left behind.
+    private static func moveLeaf(to uuid: String, in url: URL, sessionID: String) {
+        let prompt = lastPromptText(of: url) ?? ""
+        let entry: [String: Any] = ["type": "last-prompt", "lastPrompt": prompt,
+                                    "leafUuid": uuid, "sessionId": sessionID]
+        guard let data = try? JSONSerialization.data(withJSONObject: entry),
+              let line = String(data: data, encoding: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(Data((line + "\n").utf8))
+            try? handle.close()
+        }
+    }
+
+    private static func lastPromptText(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        let start = size > 262_144 ? size - 262_144 : 0
+        try? handle.seek(toOffset: start)
+        guard let data = try? handle.readToEnd(), let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n").reversed()
+        where line.contains("\"last-prompt\"") {
+            guard let lineData = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
+            return object["lastPrompt"] as? String ?? ""
+        }
+        return nil
     }
 
     /// The uuid of the last entry, so an appended turn hangs off it. Read from
