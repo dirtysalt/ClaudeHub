@@ -1798,16 +1798,21 @@ private struct TabChip: View {
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            // Says this conversation runs on something other than the default
-            // launch command — another model, most likely.
-            if tab.isConversation, let launch = LaunchProfiles.named(tab.launchProfile),
-               launch.name != LaunchProfiles.defaultProfile?.name {
-                Text(launch.badge)
-                    .font(.system(size: 8, weight: .bold))
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
-                    .help("Runs with \(launch.name): \(launch.command)")
+            if tab.isCodex {
+                AgentTag(agent: .codex)
+            } else if tab.isConversation {
+                if let launch = LaunchProfiles.resolve(tab.launchProfile),
+                   (launch.command.localizedCaseInsensitiveContains("deepseek")
+                    || launch.name != LaunchProfiles.defaultProfile?.name) {
+                    Text(launch.badge.uppercased())
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
+                        .help("Runs with \(launch.name): \(launch.command)")
+                } else {
+                    AgentTag(agent: .claude)
+                }
             }
             if let number {
                 Text("#\(number)")
