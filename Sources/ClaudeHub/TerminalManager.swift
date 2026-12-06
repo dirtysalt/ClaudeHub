@@ -97,6 +97,17 @@ final class TerminalManager: NSObject, ObservableObject {
     private var deadTabs: Set<String> = []
     private(set) var claudePath: String = "claude"
 
+    /// Where `codex` lives: a login shell would find it, but this shell is
+    /// not interactive and the app's PATH is not the login one.
+    static let codexPath: String = {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        return ["/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+                "\(home)/.local/bin/codex", "\(home)/.npm-global/bin/codex",
+                "\(home)/utils/npm/global/bin/codex"]
+            .first { fm.isExecutableFile(atPath: $0) } ?? "codex"
+    }()
+
     /// The bundled zoetrope binary (Resources/bin/zoe) — the session flow
     /// graph, https://github.com/furkankly/zoetrope — or one the user
     /// installed themselves. Nil in source builds that skipped bundling.
@@ -509,6 +520,10 @@ final class TerminalManager: NSObject, ObservableObject {
             // The shell stays afterwards, so the output can be scrolled and
             // the command run again.
             start(view, envArray, "\(command); echo; exec /bin/zsh -i -l", in: tab.cwd)
+        case .codex(let id):
+            // Codex keeps its own transcripts; the tab just points at one.
+            let command = "exec \(ClaudeSession.shellQuote(Self.codexPath)) resume \(ClaudeSession.shellQuote(id))"
+            start(view, envArray, command, in: tab.cwd)
         case .cursor(let chat):
             let missing = "echo 'The Cursor agent is not installed. Install it with:'; echo; "
                 + "echo '  curl https://cursor.com/install -fsS | bash'; echo; exec /bin/zsh -i -l"

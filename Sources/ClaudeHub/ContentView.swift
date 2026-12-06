@@ -7,6 +7,9 @@ struct ContentView: View {
     @EnvironmentObject var usage: UsageStore
     @EnvironmentObject var git: GitStore
     @EnvironmentObject var cursorUsage: CursorUsageStore
+    /// Which agent each conversation is currently on (see AgentLinks).
+    @ObservedObject var agentLinks = AgentLinks.shared
+    @State private var agentSwitchError: String?
     @ObservedObject var terminalManager = TerminalManager.shared
     @ObservedObject var updates = UpdateChecker.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -295,6 +298,14 @@ struct ContentView: View {
         } message: {
             Text(renameError ?? "")
         }
+        .alert("Could not switch agent", isPresented: Binding(
+            get: { agentSwitchError != nil },
+            set: { if !$0 { agentSwitchError = nil } }
+        )) {
+            Button("OK", role: .cancel) { agentSwitchError = nil }
+        } message: {
+            Text(agentSwitchError ?? "")
+        }
     }
 
     private var window: some View {
@@ -317,10 +328,9 @@ struct ContentView: View {
             git.startPolling()
             syncVisibleTabs()
             updates.check()
-            // The probe needs a folder Claude Code already trusts, so it waits
-            // for the first scan — off the sidebar's own update cycle.
-            usage.startPolling { store.projects.first?.path }
-            cursorUsage.start()
+            // Usage is not polled: reading it means starting a hidden claude
+            // session every couple of minutes, which is not worth a number in
+            // the sidebar. Claude → Usage & Limits still asks on demand.
         }
 
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -330,10 +340,6 @@ struct ContentView: View {
             git.scan()
             // Coming back from the login page in the browser lands here.
             accounts.refresh()
-            // The limits are not polled behind a window nobody is watching, so
-            // coming back to it is when they are worth re-reading.
-            usage.refresh()
-            cursorUsage.refresh()
         }
         .onChange(of: store.projects) { _, projects in
             // A ⌘N tab is titled after its folder until the transcript exists.
@@ -451,6 +457,7 @@ struct ContentView: View {
             .selectionDisabled()
         case .session(let session):
             SessionRow(session: session,
+                       agent: agentLinks.currentAgent(forClaude: session.id),
                        activity: activity(of: session),
                        isHidden: store.hiddenSessionIDs.contains(session.id),
                        isPinned: store.pinnedSessionIDs.contains(session.id))
@@ -553,28 +560,6 @@ struct ContentView: View {
         .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 0) {
-                // Cursor's plan first, so Claude's bars stay beside the Claude
-                // account they belong to.
-                if cursorUsage.isAvailable {
-                    UsageBars(readout: cursorUsage.readout,
-                              showsAccount: false,
-                              title: cursorUsage.planName.map { "Cursor · \($0)" } ?? "Cursor",
-                              labels: ("Week", "Other"),
-                              about: """
-                                  Week: the pool your Cursor plan includes, which \
-                                  \(CursorUsageStore.includedModels) draw on. Other: every other \
-                                  model, which does not.
-                                  """,
-                              refresh: { cursorUsage.refresh() })
-                }
-                UsageBars(readout: usageReadout,
-                          showsAccount: usageReadout.account
-                              != (accounts.activeProfile ?? accounts.current?.email),
-                          title: cursorUsage.isAvailable ? "Claude" : nil,
-                          refresh: {
-                    usage.refreshByHand()
-                    accounts.refreshLimits(force: true)
-                })
                 HStack {
                     AccountChip(accounts: accounts, tabs: tabs, usage: usage)
                 Spacer()
@@ -1023,6 +1008,43 @@ struct ContentView: View {
         profile.name == LaunchProfiles.defaultProfile?.name ? "\(profile.name) (default)" : profile.name
     }
 
+    /// Hands the conversation to the other agent: its turns are translated
+    /// into that agent's own transcript, then opened there.
+    private func handOver(_ session: ClaudeSession, to agent: ChatAgent) {
+        // Two agents on one conversation would each write their own transcript
+        // and drift apart: the tab that is running goes before the copy is
+        // taken, so the transcript is settled.
+        let previous = agent == .codex
+            ? session.id
+            : AgentLinks.shared.conversation(forClaude: session.id)?.codexID
+        if let previous, let tab = tabs.tab(forSessionID: previous) { tabs.close(tab.id) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let links = AgentLinks.shared
+            let result: Result<String, AgentLinkError>
+            switch agent {
+            case .codex:
+                result = links.continueInCodex(claudeID: session.id, cwd: session.cwd, title: session.title)
+            case .claude:
+                guard let codexID = links.conversation(forClaude: session.id)?.codexID else { return }
+                result = links.continueInClaude(codexID: codexID)
+            case .cursor:
+                return
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let id):
+                    if agent == .codex {
+                        tabs.openCodexSession(id: id, title: session.title, cwd: session.cwd)
+                    } else {
+                        tabs.openSession(session)
+                    }
+                case .failure(let error):
+                    agentSwitchError = error.message
+                }
+            }
+        }
+    }
+
     /// ⇧⌘N — pick any folder on disk, no existing session needed.
     private func newSessionInChosenFolder() {
         let panel = NSOpenPanel()
@@ -1057,6 +1079,14 @@ struct ContentView: View {
 
     @ViewBuilder
     private func sessionMenu(_ session: ClaudeSession) -> some View {
+        if !session.isCursor {
+            if agentLinks.currentAgent(forClaude: session.id) == .codex {
+                Button("Continue in Claude") { handOver(session, to: .claude) }
+            } else {
+                Button("Continue in Codex") { handOver(session, to: .codex) }
+            }
+            Divider()
+        }
         if !session.isCursor, !accounts.tokenProfiles.isEmpty {
             Menu("Resume as") {
                 ForEach(accounts.tokenProfiles, id: \.self) { profile in
@@ -2098,19 +2128,50 @@ private struct HidesTitle: ViewModifier {
     }
 }
 
+/// The agent a conversation is on, as a small monogram in front of its row.
+private struct AgentTag: View {
+    let agent: ChatAgent
+
+    var body: some View {
+        Text(agent.badge)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundStyle(color)
+            .frame(width: 16, height: 12)
+            .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
+            .help(agent.name)
+    }
+
+    private var color: Color {
+        switch agent {
+        case .claude: return .orange
+        case .codex: return .green
+        case .cursor: return .purple
+        }
+    }
+}
+
 private struct SessionRow: View {
     let session: ClaudeSession
+    /// The agent the conversation is on right now — Claude, unless it was
+    /// handed to codex.
+    let agent: ChatAgent
     let activity: TerminalActivity
     let isHidden: Bool
     let isPinned: Bool
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: session.isCursor ? "cursorarrow.rays" : "text.bubble")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-                .padding(.leading, 12)
+            Group {
+                if session.isCursor {
+                    Image(systemName: "cursorarrow.rays")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    AgentTag(agent: agent)
+                }
+            }
+            .frame(width: 16)
+            .padding(.leading, 12)
             VStack(alignment: .leading, spacing: 2) {
                 // The id after the name, because sessions started in the same
                 // worktree share the name its branch gave them.
