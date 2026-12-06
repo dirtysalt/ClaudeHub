@@ -10,6 +10,7 @@ struct ContentView: View {
     /// Which agent each conversation is currently on (see AgentLinks).
     @ObservedObject var agentLinks = AgentLinks.shared
     @State private var agentSwitchError: String?
+    @State private var isSwitchingAgent = false
     @ObservedObject var terminalManager = TerminalManager.shared
     @ObservedObject var updates = UpdateChecker.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -96,7 +97,8 @@ struct ContentView: View {
     /// was started in (⌘N) or one opened under another account, so the tab id
     /// is not always the session id.
     private func activity(of session: ClaudeSession) -> TerminalActivity {
-        guard let tab = tabs.tab(forSessionID: session.id) else { return .stopped }
+        let id = agentLinks.conversation(forClaude: session.id)?.currentID ?? session.id
+        guard let tab = tabs.tab(forSessionID: id) else { return .stopped }
         return terminalManager.activity(of: tab.id)
     }
 
@@ -1011,34 +1013,32 @@ struct ContentView: View {
     /// Hands the conversation to the other agent: its turns are translated
     /// into that agent's own transcript, then opened there.
     private func handOver(_ session: ClaudeSession, to agent: ChatAgent) {
+        guard !isSwitchingAgent else { return }
+        isSwitchingAgent = true
         // Two agents on one conversation would each write their own transcript
         // and drift apart: the tab that is running goes before the copy is
         // taken, so the transcript is settled.
-        let previous = agent == .codex
-            ? session.id
-            : AgentLinks.shared.conversation(forClaude: session.id)?.codexID
-        if let previous, let tab = tabs.tab(forSessionID: previous) { tabs.close(tab.id) }
+        let conversation = agentLinks.conversation(forClaude: session.id)
+        let ids = Set([session.id, conversation?.codexID, conversation?.openCodeID].compactMap { $0 })
+        for tab in tabs.tabs where tab.sessionID.map({ ids.contains($0) }) == true {
+            tabs.close(tab.id)
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            let links = AgentLinks.shared
-            let result: Result<String, AgentLinkError>
-            switch agent {
-            case .codex:
-                result = links.continueInCodex(claudeID: session.id, cwd: session.cwd, title: session.title)
-            case .claude:
-                guard let codexID = links.conversation(forClaude: session.id)?.codexID else { return }
-                result = links.continueInClaude(codexID: codexID)
-            case .cursor:
-                return
-            }
+            let result = AgentLinks.shared.handOver(claudeID: session.id, cwd: session.cwd,
+                                                    title: session.title, to: agent)
             DispatchQueue.main.async {
+                isSwitchingAgent = false
                 switch result {
                 case .success(let id):
-                    if agent == .codex {
+                    if agent == .opencode {
+                        tabs.openOpenCodeSession(id: id, title: session.title, cwd: session.cwd)
+                    } else if agent == .codex {
                         tabs.openCodexSession(id: id, title: session.title, cwd: session.cwd)
                     } else {
                         tabs.openSession(session)
                     }
                 case .failure(let error):
+                    tabs.openSession(session)
                     agentSwitchError = error.message
                 }
             }
@@ -1080,14 +1080,23 @@ struct ContentView: View {
     @ViewBuilder
     private func sessionMenu(_ session: ClaudeSession) -> some View {
         if !session.isCursor {
-            if agentLinks.currentAgent(forClaude: session.id) == .codex {
+            let current = agentLinks.currentAgent(forClaude: session.id)
+            if current != .claude {
                 Button("Continue in Claude") { handOver(session, to: .claude) }
-            } else {
+                    .disabled(isSwitchingAgent)
+            }
+            if current != .codex {
                 Button("Continue in Codex") { handOver(session, to: .codex) }
+                    .disabled(isSwitchingAgent)
+            }
+            if current != .opencode {
+                Button("Continue in OpenCode") { handOver(session, to: .opencode) }
+                    .disabled(isSwitchingAgent || OpenCodeTranscript.executable == nil)
             }
             Divider()
         }
-        if !session.isCursor, !accounts.tokenProfiles.isEmpty {
+        if !session.isCursor, agentLinks.currentAgent(forClaude: session.id) == .claude,
+           !accounts.tokenProfiles.isEmpty {
             Menu("Resume as") {
                 ForEach(accounts.tokenProfiles, id: \.self) { profile in
                     Button(accounts.describe(profile: profile)) {
@@ -1102,7 +1111,8 @@ struct ContentView: View {
             }
             Divider()
         }
-        if !session.isCursor, !launchChoices.isEmpty {
+        if !session.isCursor, agentLinks.currentAgent(forClaude: session.id) == .claude,
+           !launchChoices.isEmpty {
             Menu("Resume With") {
                 ForEach(launchChoices) { profile in
                     Button(launchLabel(profile)) { tabs.openSession(session, launch: profile.name) }
@@ -1798,12 +1808,12 @@ private struct TabChip: View {
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            if tab.isCodex {
+            if tab.isOpenCode {
+                AgentTag(agent: .opencode)
+            } else if tab.isCodex {
                 AgentTag(agent: .codex)
             } else if tab.isConversation {
-                if let launch = LaunchProfiles.resolve(tab.launchProfile),
-                   (launch.command.localizedCaseInsensitiveContains("deepseek")
-                    || launch.name != LaunchProfiles.defaultProfile?.name) {
+                if let launch = LaunchProfiles.resolve(tab.launchProfile) {
                     Text(launch.badge.uppercased())
                         .font(.system(size: 8, weight: .bold))
                         .padding(.horizontal, 3)
@@ -2150,6 +2160,7 @@ private struct AgentTag: View {
         switch agent {
         case .claude: return .orange
         case .codex: return .green
+        case .opencode: return .blue
         case .cursor: return .purple
         }
     }

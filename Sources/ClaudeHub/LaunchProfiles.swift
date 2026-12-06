@@ -12,11 +12,19 @@ struct LaunchProfile: Identifiable, Hashable {
 
     var id: String { name }
 
-    /// For the tab chip: "DeepSeek Pro" → "DP", "Claude" → "Cl".
+    /// Stable model labels, independent of how the user names a profile.
     var badge: String {
-        let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-        if words.count >= 2 { return words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased() }
-        return String(name.prefix(2))
+        let command = command.lowercased()
+        let label = name.lowercased()
+        guard command.contains("deepseek") || label.contains("deepseek") else { return "CL" }
+        // An explicit model argument wins over the profile's display name.
+        for (model, badge) in [("pro", "DP"), ("flash", "DF")] {
+            let pattern = "--model(?:=|\\s+)[\"']?" + model + "(?:[\"']?(?:\\s|$))"
+            if command.range(of: pattern, options: .regularExpression) != nil { return badge }
+        }
+        // The DeepSeek wrapper defaults to Flash when --model is omitted.
+        let words = label.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return words.contains("pro") || label.hasSuffix("deepseekpro") ? "DP" : "DF"
     }
 }
 

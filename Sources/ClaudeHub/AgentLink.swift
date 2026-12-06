@@ -651,18 +651,31 @@ enum CodexTranscript {
 struct AgentConversation: Codable, Identifiable {
     var claudeID: String
     var codexID: String?
+    var openCodeID: String? = nil
     var cwd: String
     var title: String
-    /// "claude" or "codex".
+    /// "claude", "codex", or "opencode".
     var current: String
     var shared: Int
     var updated: Date
 
     var id: String { claudeID }
-    var currentAgent: ChatAgent { current == "codex" ? .codex : .claude }
+    var currentAgent: ChatAgent {
+        switch current {
+        case "codex": return .codex
+        case "opencode": return .opencode
+        default: return .claude
+        }
+    }
 
     /// The id of the session on the current agent.
-    var currentID: String? { currentAgent == .codex ? codexID : claudeID }
+    var currentID: String? {
+        switch currentAgent {
+        case .codex: return codexID
+        case .opencode: return openCodeID
+        default: return claudeID
+        }
+    }
 }
 
 final class AgentLinks: ObservableObject {
@@ -706,68 +719,86 @@ final class AgentLinks: ObservableObject {
 
     // MARK: Switching
 
-    /// Claude → Codex: every turn Claude has, written into a new (or the
-    /// existing) codex session.
-    func continueInCodex(claudeID: String, cwd: String, title: String) -> Result<String, AgentLinkError> {
-        guard CodexTranscript.isAvailable else {
-            return .failure(AgentLinkError(message: "Codex has no sessions yet to take the format from. Start codex once in a terminal, then try again."))
-        }
-        let claudeURL = ClaudeTranscript.url(sessionID: claudeID, cwd: cwd)
-        let turns = ClaudeTranscript.read(claudeURL)
-        guard !turns.isEmpty else { return .failure(AgentLinkError(message: "This conversation has nothing to hand over yet.")) }
-
-        if let index = conversations.firstIndex(where: { $0.claudeID == claudeID }),
-           let codexID = conversations[index].codexID {
-            let existing = CodexTranscript.read(sessionID: codexID)
-            var merged = existing
-            if turns.count > existing.count { merged += turns.dropFirst(existing.count) }
-            // Keep old rollouts intact: Codex indexes history by byte offset.
-            // A fresh rollout also repairs handoffs made without turn boundaries.
-            guard let nextID = CodexTranscript.create(turns: merged, cwd: cwd, title: title) else {
-                return .failure(AgentLinkError(message: "Could not write a codex session."))
+    /// Keep Claude's transcript as the stable logical identity. Remote agents
+    /// receive a fresh history on handoff; only their new messages are brought
+    /// back into that transcript. No live database or rollout is rewritten.
+    func handOver(claudeID: String, cwd: String, title: String,
+                  to target: ChatAgent) -> Result<String, AgentLinkError> {
+        var snapshot: AgentConversation?
+        mutateOnMain { snapshot = self.conversation(forClaude: claudeID) }
+        var conversation = snapshot ?? AgentConversation(claudeID: claudeID, cwd: cwd,
+            title: title, current: "claude", shared: 0, updated: Date())
+        let source = conversation.currentAgent
+        if source == target, let id = conversation.currentID { return .success(id) }
+        let url = ClaudeTranscript.url(sessionID: claudeID, cwd: cwd)
+        let original = ClaudeTranscript.read(url)
+        var added: [TranscriptTurn] = []
+        do {
+            switch source {
+            case .codex:
+                guard let id = conversation.codexID, CodexTranscript.file(for: id) != nil else {
+                    throw AgentLinkError(message: "The Codex transcript could not be found.")
+                }
+                let turns = CodexTranscript.read(sessionID: id)
+                guard turns.count >= conversation.shared else {
+                    throw AgentLinkError(message: "Codex history is shorter than the last handoff. Kept the current agent to avoid losing messages.")
+                }
+                added = Array(turns.dropFirst(conversation.shared))
+            case .opencode:
+                guard let id = conversation.openCodeID else {
+                    throw AgentLinkError(message: "The OpenCode session could not be found.")
+                }
+                let turns = try OpenCodeTranscript.read(sessionID: id)
+                guard turns.count >= conversation.shared else {
+                    throw AgentLinkError(message: "OpenCode history is shorter than the last handoff. Kept the current agent to avoid losing messages.")
+                }
+                added = Array(turns.dropFirst(conversation.shared))
+            case .claude: break
+            case .cursor:
+                throw AgentLinkError(message: "Cursor handoff is not supported.")
             }
+            let merged = original + added
+            guard !merged.isEmpty else {
+                throw AgentLinkError(message: "This conversation has nothing to hand over yet.")
+            }
+            let id: String
+            switch target {
+            case .codex:
+                guard let next = CodexTranscript.create(turns: merged, cwd: cwd, title: title) else {
+                    throw AgentLinkError(message: "Could not create Codex history. Start Codex once in a terminal, then try again.")
+                }
+                id = next
+                conversation.codexID = id
+                conversation.current = "codex"
+            case .opencode:
+                id = try OpenCodeTranscript.create(turns: merged, cwd: cwd, title: title)
+                conversation.openCodeID = id
+                conversation.current = "opencode"
+            case .claude:
+                id = claudeID
+                conversation.current = "claude"
+            case .cursor:
+                throw AgentLinkError(message: "Cursor handoff is not supported.")
+            }
+            if !added.isEmpty {
+                guard ClaudeTranscript.append(added, to: url, sessionID: claudeID, cwd: cwd) != nil else {
+                    throw AgentLinkError(message: "Could not save the handed-over messages to Claude history.")
+                }
+            }
+            conversation.shared = merged.count
+            conversation.title = title
+            conversation.updated = Date()
+            let updated = conversation
             mutateOnMain {
-                guard let index = self.conversations.firstIndex(where: { $0.claudeID == claudeID }) else { return }
-                self.conversations[index].codexID = nextID
-                self.conversations[index].shared = merged.count
-                self.conversations[index].current = "codex"
-                self.conversations[index].updated = Date()
+                self.conversations.removeAll { $0.claudeID == claudeID }
+                self.conversations.append(updated)
                 self.save()
             }
-            return .success(nextID)
+            return .success(id)
+        } catch let error as AgentLinkError {
+            return .failure(error)
+        } catch {
+            return .failure(AgentLinkError(message: "Could not hand over the conversation: \(error.localizedDescription)"))
         }
-
-        guard let codexID = CodexTranscript.create(turns: turns, cwd: cwd, title: title) else {
-            return .failure(AgentLinkError(message: "Could not write a codex session."))
-        }
-        mutateOnMain {
-            self.conversations.removeAll { $0.claudeID == claudeID }
-            self.conversations.append(AgentConversation(claudeID: claudeID, codexID: codexID, cwd: cwd,
-                                                        title: title, current: "codex",
-                                                        shared: turns.count, updated: Date()))
-            self.save()
-        }
-        return .success(codexID)
-    }
-
-    /// Codex → Claude: the turns codex gained since the handoff are appended to
-    /// Claude's own transcript, so Claude's history stays one file.
-    func continueInClaude(codexID: String) -> Result<String, AgentLinkError> {
-        guard let index = conversations.firstIndex(where: { $0.codexID == codexID }) else {
-            return .failure(AgentLinkError(message: "This codex session did not come from ClaudeHub."))
-        }
-        let conversation = conversations[index]
-        let turns = CodexTranscript.read(sessionID: codexID)
-        let url = ClaudeTranscript.url(sessionID: conversation.claudeID, cwd: conversation.cwd)
-        ClaudeTranscript.append(Array(turns.dropFirst(conversation.shared)), to: url,
-                                sessionID: conversation.claudeID, cwd: conversation.cwd)
-        mutateOnMain {
-            guard let index = self.conversations.firstIndex(where: { $0.codexID == codexID }) else { return }
-            self.conversations[index].shared = turns.count
-            self.conversations[index].current = "claude"
-            self.conversations[index].updated = Date()
-            self.save()
-        }
-        return .success(conversation.claudeID)
     }
 }

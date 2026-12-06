@@ -11,6 +11,7 @@ enum TerminalTabKind: Hashable {
     case diff(String)        // the changes in a repository, side by side
     case cursor(String?)     // `cursor-agent --resume <chat-id>`, or a fresh chat until it has one
     case codex(String)       // `codex resume <session-id>`
+    case opencode(String)    // `opencode --session <session-id>`
 }
 
 struct TerminalTab: Identifiable, Hashable {
@@ -41,7 +42,7 @@ struct TerminalTab: Identifiable, Hashable {
         switch kind {
         case .resume(let id), .newSession(let id): return id
         case .cursor(let id): return id
-        case .codex(let id): return id
+        case .codex(let id), .opencode(let id): return id
         case .shell, .command, .script, .diff: return nil
         }
     }
@@ -57,7 +58,7 @@ struct TerminalTab: Identifiable, Hashable {
     var isConversation: Bool {
         switch kind {
         case .resume, .newSession: return true
-        case .shell, .command, .script, .diff, .cursor, .codex: return false
+        case .shell, .command, .script, .diff, .cursor, .codex, .opencode: return false
         }
     }
 
@@ -71,9 +72,13 @@ struct TerminalTab: Identifiable, Hashable {
         return false
     }
 
-    /// A conversation with either agent: what gets a status dot, a name you
-    /// can change, and an image when you paste one.
-    var isChat: Bool { isConversation || isCursor || isCodex }
+    var isOpenCode: Bool {
+        if case .opencode = kind { return true }
+        return false
+    }
+
+    /// A conversation tab, rather than a shell or a one-shot command.
+    var isChat: Bool { isConversation || isCursor || isCodex || isOpenCode }
 }
 
 final class TabsModel: ObservableObject {
@@ -131,7 +136,7 @@ final class TabsModel: ObservableObject {
                             isCursor: tab.isCursor, profile: tab.profile,
                             pinnedToSignedIn: tab.pinnedToSignedIn, isActive: id == activeTabID,
                             launchProfile: tab.launchProfile,
-                            agent: tab.isCodex ? "codex" : nil)
+                            agent: tab.isOpenCode ? "opencode" : (tab.isCodex ? "codex" : nil))
         }
         if let data = try? JSONEncoder().encode(saved) {
             UserDefaults.standard.set(data, forKey: Self.savedTabsKey)
@@ -150,6 +155,9 @@ final class TabsModel: ObservableObject {
             if entry.isCursor {
                 tab = TerminalTab(id: "cursor-\(entry.sessionID)", title: entry.title, cwd: entry.cwd,
                                   kind: .cursor(entry.sessionID), chatName: entry.title)
+            } else if entry.agent == "opencode" {
+                tab = TerminalTab(id: "opencode-\(entry.sessionID)", title: entry.title, cwd: entry.cwd,
+                                  kind: .opencode(entry.sessionID), chatName: entry.title)
             } else if entry.agent == "codex" {
                 tab = TerminalTab(id: "codex-\(entry.sessionID)", title: entry.title, cwd: entry.cwd,
                                   kind: .codex(entry.sessionID), chatName: entry.title)
@@ -197,11 +205,14 @@ final class TabsModel: ObservableObject {
     func openSession(_ session: ClaudeSession, profile: String? = nil, signedIn: Bool = false,
                      launch: String? = nil) {
         if session.isCursor { return openCursorChat(session) }
-        // A conversation whose current agent is codex opens there, whatever
-        // the row it came from was.
-        if launch == nil, let conversation = AgentLinks.shared.conversation(forClaude: session.id),
-           conversation.currentAgent == .codex, let codexID = conversation.codexID {
-            return openCodexSession(id: codexID, title: conversation.title, cwd: conversation.cwd)
+        // The sidebar keeps the Claude id; open the agent it was last on.
+        if launch == nil, let conversation = AgentLinks.shared.conversation(forClaude: session.id) {
+            if conversation.currentAgent == .codex, let id = conversation.codexID {
+                return openCodexSession(id: id, title: conversation.title, cwd: conversation.cwd)
+            }
+            if conversation.currentAgent == .opencode, let id = conversation.openCodeID {
+                return openOpenCodeSession(id: id, title: conversation.title, cwd: conversation.cwd)
+            }
         }
         if let launch {
             LaunchProfiles.remember(launch, for: session.id)
@@ -279,8 +290,14 @@ final class TabsModel: ObservableObject {
         ))
     }
 
-    /// Opens (or brings forward) a codex session. The id is codex's own, so
-    /// the same session is never opened twice.
+    /// Opens or brings forward the native OpenCode session.
+    func openOpenCodeSession(id: String, title: String, cwd: String) {
+        let tabID = "opencode-\(id)"
+        if tabs.contains(where: { $0.id == tabID }) { return show(tabID) }
+        append(TerminalTab(id: tabID, title: title, cwd: cwd, kind: .opencode(id), chatName: title))
+    }
+
+    /// Opens or brings forward the native Codex session.
     func openCodexSession(id: String, title: String, cwd: String) {
         let tabID = "codex-\(id)"
         if tabs.contains(where: { $0.id == tabID }) { return show(tabID) }

@@ -5,6 +5,7 @@ import SwiftUI
 /// session in the sidebar, newest first, which opens in a tab when picked.
 struct QuickSwitcherView: View {
     @ObservedObject var tabs: TabsModel
+    @ObservedObject private var agentLinks = AgentLinks.shared
     /// The sidebar's sessions (hidden ones left out).
     let sessions: [ClaudeSession]
     let dismiss: () -> Void
@@ -47,7 +48,7 @@ struct QuickSwitcherView: View {
         // A session with a tab is listed once, as the tab.
         let open = Set(tabs.tabs.compactMap(\.sessionID))
         let rest = sessions
-            .filter { !open.contains($0.id) }
+            .filter { !open.contains(agentLinks.conversation(forClaude: $0.id)?.currentID ?? $0.id) }
             .sorted { $0.lastActivity > $1.lastActivity }
         let items = ordered.map(Item.tab) + rest.map(Item.session)
         let words = query.lowercased().split(separator: " ").map(String.init)

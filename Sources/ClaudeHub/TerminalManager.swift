@@ -520,6 +520,10 @@ final class TerminalManager: NSObject, ObservableObject {
             // The shell stays afterwards, so the output can be scrolled and
             // the command run again.
             start(view, envArray, "\(command); echo; exec /bin/zsh -i -l", in: tab.cwd)
+        case .opencode(let id):
+            let executable = OpenCodeTranscript.executable ?? "opencode"
+            let command = "exec \(ClaudeSession.shellQuote(executable)) --session \(ClaudeSession.shellQuote(id))"
+            start(view, envArray, command, in: tab.cwd)
         case .codex(let id):
             // Codex keeps its own transcripts; the tab just points at one.
             let command = "exec \(ClaudeSession.shellQuote(Self.codexPath)) resume \(ClaudeSession.shellQuote(id))"
