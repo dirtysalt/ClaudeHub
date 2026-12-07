@@ -4,14 +4,12 @@ import Foundation
 enum ChatAgent: Hashable {
     case claude
     case cursor
-    case codex
     case opencode
 
     var name: String {
         switch self {
         case .claude: return "Claude"
         case .cursor: return "Cursor"
-        case .codex: return "Codex"
         case .opencode: return "OpenCode"
         }
     }
@@ -21,7 +19,6 @@ enum ChatAgent: Hashable {
         switch self {
         case .claude: return "CL"
         case .cursor: return "CU"
-        case .codex: return "CX"
         case .opencode: return "OC"
         }
     }
@@ -45,7 +42,6 @@ struct ClaudeSession: Identifiable, Hashable {
     var startedAt: Date? = nil
 
     var isCursor: Bool { agent == .cursor }
-    var isCodex: Bool { agent == .codex }
 
     /// The conversation as text, for searching it.
     var transcriptURL: URL? { isCursor ? cursorTranscript : fileURL }

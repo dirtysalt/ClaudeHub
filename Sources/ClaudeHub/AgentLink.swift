@@ -242,431 +242,6 @@ enum ClaudeTranscript {
     }
 }
 
-// MARK: - Codex's rollouts
-
-enum CodexTranscript {
-    static var sessionsRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
-    }
-
-    /// Codex is stricter about `session_meta` than about anything after it: a
-    /// transcript only starts from the first line of one codex itself wrote.
-    ///
-    /// Codex's line shapes. The TUI draws its history from `event_msg`
-    /// item_completed entries, not from the model-facing `response_item`
-    /// messages, so a conversation written only as the latter resumes fine and
-    /// shows nothing — both are written here.
-    struct CodexTemplates {
-        var meta: [String: Any]
-        var userItem: [String: Any]?
-        var userMessage: [String: Any]?
-        var agentItem: [String: Any]?
-        var assistantMessage: [String: Any]?
-    }
-
-    private static var cachedTemplates: CodexTemplates??
-
-    private static var templates: CodexTemplates? {
-        if let cached = cachedTemplates { return cached }
-        let found = scanForTemplates()
-        cachedTemplates = .some(found)
-        return found
-    }
-
-    private static func scanForTemplates() -> CodexTemplates? {
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: sessionsRoot, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-        var rollouts: [URL] = []
-        for year in files {
-            let months = (try? FileManager.default.contentsOfDirectory(at: year, includingPropertiesForKeys: nil)) ?? []
-            for month in months {
-                let days = (try? FileManager.default.contentsOfDirectory(at: month, includingPropertiesForKeys: nil)) ?? []
-                for day in days {
-                    let names = (try? FileManager.default.contentsOfDirectory(at: day, includingPropertiesForKeys: nil)) ?? []
-                    rollouts += names.filter { $0.pathExtension == "jsonl" && $0.lastPathComponent.hasPrefix("rollout-") }
-                }
-            }
-        }
-        guard !rollouts.isEmpty else { return nil }
-        var found: CodexTemplates?
-        for file in rollouts.sorted(by: { $0.path > $1.path }) {
-            guard let pieces = shapes(in: file) else { continue }
-            if var current = found {
-                current.userItem = current.userItem ?? pieces.userItem
-                current.userMessage = current.userMessage ?? pieces.userMessage
-                current.agentItem = current.agentItem ?? pieces.agentItem
-                current.assistantMessage = current.assistantMessage ?? pieces.assistantMessage
-                found = current
-            } else {
-                found = pieces
-            }
-            if let found, found.userItem != nil, found.userMessage != nil,
-               found.agentItem != nil, found.assistantMessage != nil { return found }
-        }
-        if let found, found.userItem != nil || found.userMessage != nil { return found }
-        return nil
-    }
-
-    /// The line shapes as one rollout writes them.
-    private static func shapes(in file: URL) -> CodexTemplates? {
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-        var meta: [String: Any]?
-        var result: CodexTemplates?
-        for line in text.split(separator: "\n").prefix(400) {
-            guard let data = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let type = object["type"] as? String
-            let payload = object["payload"] as? [String: Any]
-            if type == "session_meta", meta == nil { meta = object }
-            if result == nil, let meta { result = CodexTemplates(meta: meta) }
-            guard var current = result else { continue }
-            if type == "event_msg", payload?["type"] as? String == "item_completed",
-               let item = payload?["item"] as? [String: Any] {
-                switch item["type"] as? String {
-                case "UserMessage": current.userItem = current.userItem ?? object
-                case "AgentMessage": current.agentItem = current.agentItem ?? object
-                default: break
-                }
-            }
-            if type == "response_item", payload?["type"] as? String == "message" {
-                switch payload?["role"] as? String {
-                case "user": current.userMessage = current.userMessage ?? object
-                case "assistant": current.assistantMessage = current.assistantMessage ?? object
-                default: break
-                }
-            }
-            result = current
-        }
-        return result
-    }
-
-    static var isAvailable: Bool {
-        guard let templates else { return false }
-        return templates.userItem != nil || templates.userMessage != nil
-    }
-
-    static func file(for sessionID: String) -> URL? {
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: sessionsRoot, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-        for year in files {
-            let months = (try? FileManager.default.contentsOfDirectory(at: year, includingPropertiesForKeys: nil)) ?? []
-            for month in months {
-                let days = (try? FileManager.default.contentsOfDirectory(at: month, includingPropertiesForKeys: nil)) ?? []
-                for day in days {
-                    let names = (try? FileManager.default.contentsOfDirectory(at: day, includingPropertiesForKeys: nil)) ?? []
-                    if let hit = names.first(where: { $0.lastPathComponent.hasSuffix(sessionID + ".jsonl") }) {
-                        return hit
-                    }
-                }
-            }
-        }
-        return nil
-    }
-
-    /// The turns codex's own record shows: event items when the rollout has
-    /// them, the model-facing messages when it does not.
-    static func read(sessionID: String) -> [TranscriptTurn] {
-        guard let file = file(for: sessionID),
-              let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
-        func stampOf(_ object: [String: Any]) -> Date {
-            (object["timestamp"] as? String).flatMap(date) ?? Date()
-        }
-        func body(of content: Any?) -> String {
-            guard let blocks = content as? [[String: Any]] else { return "" }
-            return blocks.compactMap { block -> String? in
-                switch block["type"] as? String {
-                case "text", "Text", "input_text", "output_text": return block["text"] as? String
-                default: return nil
-                }
-            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        var events: [TranscriptTurn] = []
-        var messages: [TranscriptTurn] = []
-        var toolLines: [String] = []
-        for line in text.split(separator: "\n").dropFirst() {
-            guard let data = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let payload = object["payload"] as? [String: Any] else { continue }
-            switch (object["type"] as? String, payload["type"] as? String) {
-            case ("event_msg", "item_completed"):
-                guard let item = payload["item"] as? [String: Any] else { continue }
-                let value = body(of: item["content"])
-                guard !value.isEmpty else { continue }
-                switch item["type"] as? String {
-                case "UserMessage":
-                    events.append(TranscriptTurn(role: .user, text: value, tools: [], at: stampOf(object)))
-                case "AgentMessage":
-                    events.append(TranscriptTurn(role: .assistant, text: value, tools: [], at: stampOf(object)))
-                default:
-                    break
-                }
-            case ("response_item", "message"):
-                let role = payload["role"] as? String
-                guard role == "user" || role == "assistant" else { continue }
-                let value = body(of: payload["content"])
-                guard !value.isEmpty else { continue }
-                messages.append(TranscriptTurn(role: role == "user" ? .user : .assistant,
-                                               text: value, tools: [], at: stampOf(object)))
-            case ("response_item", "custom_tool_call"):
-                toolLines.append("→ \(payload["name"] as? String ?? "tool"): \(short(payload["input"]))")
-            case ("response_item", "custom_tool_call_output"):
-                toolLines.append("← \(short(payload["output"]))")
-            default:
-                continue
-            }
-        }
-        var turns = events.isEmpty ? messages : events
-        if !toolLines.isEmpty, let last = turns.lastIndex(where: { $0.role == .assistant }) {
-            turns[last].tools += toolLines
-        }
-        return turns
-    }
-
-    /// A rollout codex will resume and show: `session_meta` from a real one,
-    /// then each turn as the pair codex writes — an event item for the TUI and
-    /// a model-facing message for the next request.
-    static func create(turns: [TranscriptTurn], cwd: String, title: String) -> String? {
-        guard let templates, templates.userItem != nil || templates.userMessage != nil else { return nil }
-        let id = UUID().uuidString.lowercased()
-        let now = Date()
-        var meta = templates.meta
-        meta["timestamp"] = stamp(now)
-        if var payload = meta["payload"] as? [String: Any] {
-            payload["id"] = id
-            payload["session_id"] = id
-            payload["timestamp"] = stamp(now)
-            payload["cwd"] = cwd
-            payload["runtime_workspace_roots"] = [cwd]
-            payload["account_scoped"] = false
-            payload.removeValue(forKey: "creator_user_id")
-            payload.removeValue(forKey: "creator_account_id")
-            payload.removeValue(forKey: "git")
-            meta["payload"] = payload
-        }
-        var lines = [json(meta)]
-        lines += turnLines(turns, sessionID: id, startingAt: 1, using: templates)
-        let day = dayFolder(now)
-        try? FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
-        let name = "rollout-\(fileStamp(now))-\(id).jsonl"
-        guard let data = (lines.joined(separator: "\n") + "\n").data(using: .utf8) else { return nil }
-        do {
-            try data.write(to: day.appendingPathComponent(name), options: .atomic)
-        } catch {
-            return nil
-        }
-        addToIndex(id: id, title: title)
-        return id
-    }
-
-    static func append(_ turns: [TranscriptTurn], to sessionID: String) {
-        guard !turns.isEmpty, let file = file(for: sessionID),
-              let shapes = shapes(in: file) else { return }
-        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        let ordinal = text.split(separator: "\n").count
-        let lines = turnLines(turns, sessionID: sessionID, startingAt: ordinal, using: shapes)
-        guard !lines.isEmpty, let handle = try? FileHandle(forWritingTo: file) else { return }
-        handle.seekToEndOfFile()
-        handle.write(Data((lines.joined(separator: "\n") + "\n").utf8))
-        try? handle.close()
-    }
-
-    /// Rewrites a rollout in place from a full turn list — used when codex has
-    /// gained turns *and* the file's line shapes are old or incomplete (a
-    /// rollout written only as model-facing messages resumes but shows no
-    /// history).
-    @discardableResult
-    static func rewrite(sessionID: String, turns: [TranscriptTurn]) -> Bool {
-        guard let file = file(for: sessionID),
-              let text = try? String(contentsOf: file, encoding: .utf8),
-              let first = text.split(separator: "\n").first,
-              let data = first.data(using: .utf8),
-              var meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              var shapes = shapes(in: file) else { return false }
-        // A file from an older version of this code may have only some of the
-        // line shapes; the rest come from any real rollout.
-        if let known = templates {
-            shapes.userItem = shapes.userItem ?? known.userItem
-            shapes.userMessage = shapes.userMessage ?? known.userMessage
-            shapes.agentItem = shapes.agentItem ?? known.agentItem
-            shapes.assistantMessage = shapes.assistantMessage ?? known.assistantMessage
-        }
-        meta["timestamp"] = stamp(Date())
-        if var payload = meta["payload"] as? [String: Any] {
-            payload["timestamp"] = stamp(Date())
-            // Keep the id, so codex still knows this thread.
-            payload["id"] = sessionID
-            payload["session_id"] = sessionID
-            meta["payload"] = payload
-        }
-        var lines = [json(meta)]
-        lines += turnLines(turns, sessionID: sessionID, startingAt: 1, using: shapes)
-        guard let output = (lines.joined(separator: "\n") + "\n").data(using: .utf8) else { return false }
-        do {
-            try output.write(to: file, options: .atomic)
-        } catch {
-            return false
-        }
-        return true
-    }
-
-    private static func turnLines(_ turns: [TranscriptTurn],
-                                  sessionID: String,
-                                  startingAt ordinal: Int,
-                                  using templates: CodexTemplates) -> [String] {
-        var lines: [String] = []
-        var index = ordinal
-        var turnID: String?
-        var turnStartedAt = 0
-        var lastTimestamp = ""
-        func event(_ payload: [String: Any], timestamp: String) {
-            lines.append(json(["timestamp": timestamp, "ordinal": index,
-                               "type": "event_msg", "payload": payload]))
-            index += 1
-        }
-        func finishTurn() {
-            guard let turnID else { return }
-            event(["type": "task_complete", "turn_id": turnID, "root_turn_id": turnID,
-                   "started_at": turnStartedAt, "completed_at": turnStartedAt,
-                   "duration_ms": 0], timestamp: lastTimestamp)
-        }
-        for turn in turns {
-            if turnID == nil || turn.role == .user {
-                finishTurn()
-                let nextID = UUID().uuidString.lowercased()
-                turnID = nextID
-                turnStartedAt = Int(turn.at.timeIntervalSince1970)
-                event(["type": "task_started", "turn_id": nextID, "root_turn_id": nextID,
-                       "started_at": turnStartedAt, "collaboration_mode_kind": "default",
-                       "turn_attribution": ["turn_id": nextID, "root_turn_id": nextID,
-                                            "turn_trigger": "user"]], timestamp: stamp(turn.at))
-            }
-            lastTimestamp = stamp(turn.at)
-            let id = UUID().uuidString.lowercased()
-            let timestamp = stamp(turn.at)
-            func emit(_ template: [String: Any], _ mutate: (inout [String: Any]) -> Void) {
-                var object = template
-                object["timestamp"] = timestamp
-                object["ordinal"] = index
-                var payload = object["payload"] as? [String: Any] ?? [:]
-                mutate(&payload)
-                if object["type"] as? String == "event_msg" {
-                    payload["thread_id"] = sessionID
-                    payload["turn_id"] = turnID
-                    payload["started_at_ms"] = Int(turn.at.timeIntervalSince1970 * 1000)
-                    payload["completed_at_ms"] = Int(turn.at.timeIntervalSince1970 * 1000)
-                }
-                object["payload"] = payload
-                lines.append(json(object))
-                index += 1
-            }
-            if turn.role == .user {
-                if let template = templates.userItem {
-                    emit(template) { payload in
-                        var item = payload["item"] as? [String: Any] ?? [:]
-                        item["id"] = id
-                        item["content"] = [["type": "text", "text": turn.body]]
-                        payload["item"] = item
-                    }
-                }
-                if let template = templates.userMessage {
-                    emit(template) { payload in
-                        payload["id"] = "msg_\(id)"
-                        payload["content"] = [["type": "input_text", "text": turn.body]]
-                    }
-                }
-            } else {
-                if let template = templates.agentItem {
-                    emit(template) { payload in
-                        var item = payload["item"] as? [String: Any] ?? [:]
-                        item["id"] = "msg_\(id)"
-                        item["content"] = [["type": "Text", "text": turn.body]]
-                        payload["item"] = item
-                    }
-                }
-                if let template = templates.assistantMessage {
-                    emit(template) { payload in
-                        payload["id"] = "msg_\(id)"
-                        payload["content"] = [["type": "output_text", "text": turn.body]]
-                    }
-                }
-            }
-        }
-        finishTurn()
-        return lines
-    }
-
-    private static func addToIndex(id: String, title: String) {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/session_index.jsonl")
-        let entry: [String: Any] = ["id": id, "thread_name": title, "updated_at": stamp(Date())]
-        guard let data = (json(entry) + "\n").data(using: .utf8) else { return }
-        if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(data)
-            try? handle.close()
-        } else {
-            try? data.write(to: url, options: .atomic)
-        }
-    }
-
-    private static func flatten(_ content: Any?) -> String {
-        guard let blocks = content as? [[String: Any]] else { return "" }
-        return blocks.compactMap { block -> String? in
-            switch block["type"] as? String {
-            case "text", "input_text", "output_text": return block["text"] as? String
-            default: return nil
-            }
-        }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func short(_ value: Any?) -> String {
-        guard let value else { return "" }
-        let text: String
-        if let string = value as? String {
-            text = string
-        } else if let data = try? JSONSerialization.data(withJSONObject: value),
-                  let json = String(data: data, encoding: .utf8) {
-            text = json
-        } else {
-            text = "\(value)"
-        }
-        let flat = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        return flat.count > 240 ? String(flat.prefix(240)) + "…" : flat
-    }
-
-    private static func json(_ object: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let text = String(data: data, encoding: .utf8) else { return "{}" }
-        return text
-    }
-
-    private static func dayFolder(_ date: Date) -> URL {
-        let parts = stamp(date).prefix(10).split(separator: "-").map(String.init)
-        return sessionsRoot.appendingPathComponent(parts[0])
-            .appendingPathComponent(parts[1]).appendingPathComponent(parts[2])
-    }
-
-    /// rollout-2026-12-05T19-02-01-<id>.jsonl
-    private static func fileStamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH-mm-ss"
-        return formatter.string(from: date)
-    }
-
-    private static func date(_ text: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: text) ?? ISO8601DateFormatter().date(from: text)
-    }
-
-    private static func stamp(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
-    }
-}
-
 // MARK: - Which agent each conversation is on
 
 /// One conversation, and the session it currently lives in on each agent.
@@ -676,11 +251,10 @@ enum CodexTranscript {
 /// `shared` turns of either transcript are the same conversation.
 struct AgentConversation: Codable, Identifiable {
     var claudeID: String
-    var codexID: String?
     var openCodeID: String? = nil
     var cwd: String
     var title: String
-    /// "claude", "codex", or "opencode".
+    /// "claude" or "opencode".
     var current: String
     var shared: Int
     var updated: Date
@@ -688,7 +262,6 @@ struct AgentConversation: Codable, Identifiable {
     var id: String { claudeID }
     var currentAgent: ChatAgent {
         switch current {
-        case "codex": return .codex
         case "opencode": return .opencode
         default: return .claude
         }
@@ -697,7 +270,6 @@ struct AgentConversation: Codable, Identifiable {
     /// The id of the session on the current agent.
     var currentID: String? {
         switch currentAgent {
-        case .codex: return codexID
         case .opencode: return openCodeID
         default: return claudeID
         }
@@ -734,10 +306,6 @@ final class AgentLinks: ObservableObject {
         conversations.first { $0.claudeID == id }
     }
 
-    func conversation(forCodex id: String) -> AgentConversation? {
-        conversations.first { $0.codexID == id }
-    }
-
     /// Which agent clicking this conversation's row should open.
     func currentAgent(forClaude id: String) -> ChatAgent {
         conversation(forClaude: id)?.currentAgent ?? .claude
@@ -762,15 +330,6 @@ final class AgentLinks: ObservableObject {
         var added: [TranscriptTurn] = []
         do {
             switch source {
-            case .codex:
-                guard let id = conversation.codexID, CodexTranscript.file(for: id) != nil else {
-                    throw AgentLinkError(message: "The Codex transcript could not be found.")
-                }
-                let turns = CodexTranscript.read(sessionID: id)
-                guard turns.count >= conversation.shared else {
-                    throw AgentLinkError(message: "Codex history is shorter than the last handoff. Kept the current agent to avoid losing messages.")
-                }
-                added = Array(turns.dropFirst(conversation.shared))
             case .opencode:
                 guard let id = conversation.openCodeID else {
                     throw AgentLinkError(message: "The OpenCode session could not be found.")
@@ -790,13 +349,6 @@ final class AgentLinks: ObservableObject {
             }
             let id: String
             switch target {
-            case .codex:
-                guard let next = CodexTranscript.create(turns: merged, cwd: cwd, title: title) else {
-                    throw AgentLinkError(message: "Could not create Codex history. Start Codex once in a terminal, then try again.")
-                }
-                id = next
-                conversation.codexID = id
-                conversation.current = "codex"
             case .opencode:
                 id = try OpenCodeTranscript.create(turns: merged, cwd: cwd, title: title)
                 conversation.openCodeID = id

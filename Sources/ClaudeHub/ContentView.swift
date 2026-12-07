@@ -1019,7 +1019,7 @@ struct ContentView: View {
         // and drift apart: the tab that is running goes before the copy is
         // taken, so the transcript is settled.
         let conversation = agentLinks.conversation(forClaude: session.id)
-        let ids = Set([session.id, conversation?.codexID, conversation?.openCodeID].compactMap { $0 })
+        let ids = Set([session.id, conversation?.openCodeID].compactMap { $0 })
         for tab in tabs.tabs where tab.sessionID.map({ ids.contains($0) }) == true {
             tabs.close(tab.id)
         }
@@ -1032,8 +1032,6 @@ struct ContentView: View {
                 case .success(let id):
                     if agent == .opencode {
                         tabs.openOpenCodeSession(id: id, title: session.title, cwd: session.cwd)
-                    } else if agent == .codex {
-                        tabs.openCodexSession(id: id, title: session.title, cwd: session.cwd)
                     } else {
                         tabs.openSession(session)
                     }
@@ -1083,10 +1081,6 @@ struct ContentView: View {
             let current = agentLinks.currentAgent(forClaude: session.id)
             if current != .claude {
                 Button("Continue in Claude") { handOver(session, to: .claude) }
-                    .disabled(isSwitchingAgent)
-            }
-            if current != .codex {
-                Button("Continue in Codex") { handOver(session, to: .codex) }
                     .disabled(isSwitchingAgent)
             }
             if current != .opencode {
@@ -1810,8 +1804,6 @@ private struct TabChip: View {
             }
             if tab.isOpenCode {
                 AgentTag(agent: .opencode)
-            } else if tab.isCodex {
-                AgentTag(agent: .codex)
             } else if tab.isConversation {
                 if let launch = LaunchProfiles.resolve(tab.launchProfile) {
                     Text(launch.badge.uppercased())
@@ -2159,7 +2151,6 @@ private struct AgentTag: View {
     private var color: Color {
         switch agent {
         case .claude: return .orange
-        case .codex: return .green
         case .opencode: return .blue
         case .cursor: return .purple
         }
@@ -2169,7 +2160,7 @@ private struct AgentTag: View {
 private struct SessionRow: View {
     let session: ClaudeSession
     /// The agent the conversation is on right now — Claude, unless it was
-    /// handed to codex.
+    /// handed to OpenCode.
     let agent: ChatAgent
     let activity: TerminalActivity
     let isHidden: Bool
