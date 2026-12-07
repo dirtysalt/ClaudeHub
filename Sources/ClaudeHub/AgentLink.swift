@@ -24,12 +24,38 @@ struct TranscriptTurn {
 // MARK: - Claude's transcripts
 
 enum ClaudeTranscript {
-    /// `~/.claude/projects/<cwd with / → ->/<id>.jsonl`
+    /// `~/.claude/projects/<cwd, every non-alphanumeric → ->/<id>.jsonl`
+    ///
+    /// Claude Code replaces the whole run of separators, so
+    /// `…/CelerData/.claude/worktrees/x` is `…-CelerData--claude-worktrees-x`:
+    /// mapping only `/` lands in a folder that does not exist, and a session
+    /// started in a worktree then looks empty.
     static func url(sessionID: String, cwd: String) -> URL {
-        let folder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/projects")
-            .appendingPathComponent(cwd.replacingOccurrences(of: "/", with: "-"))
-        return folder.appendingPathComponent(sessionID + ".jsonl")
+        folder.appendingPathComponent(folderName(for: cwd))
+            .appendingPathComponent(sessionID + ".jsonl")
+    }
+
+    /// `-Users-dirlt-repo-CelerData--claude-worktrees-x`, as Claude Code names
+    /// the folder: every character outside ASCII alphanumerics is a dash.
+    static func folderName(for cwd: String) -> String {
+        String(cwd.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
+    }
+
+    private static var folder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+    }
+
+    /// The transcript as it is on disk. The computed path is tried first, then
+    /// every project folder by file name — a session written by a Claude
+    /// version that encodes paths differently still gets found.
+    static func existingURL(sessionID: String, cwd: String) -> URL? {
+        let computed = url(sessionID: sessionID, cwd: cwd)
+        if FileManager.default.fileExists(atPath: computed.path) { return computed }
+        let dirs = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: nil)) ?? []
+        return dirs.lazy
+            .map { $0.appendingPathComponent(sessionID + ".jsonl") }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     static func read(_ url: URL) -> [TranscriptTurn] {
@@ -730,7 +756,8 @@ final class AgentLinks: ObservableObject {
             title: title, current: "claude", shared: 0, updated: Date())
         let source = conversation.currentAgent
         if source == target, let id = conversation.currentID { return .success(id) }
-        let url = ClaudeTranscript.url(sessionID: claudeID, cwd: cwd)
+        let url = ClaudeTranscript.existingURL(sessionID: claudeID, cwd: cwd)
+            ?? ClaudeTranscript.url(sessionID: claudeID, cwd: cwd)
         let original = ClaudeTranscript.read(url)
         var added: [TranscriptTurn] = []
         do {
