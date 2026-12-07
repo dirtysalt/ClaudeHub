@@ -78,6 +78,7 @@ struct ClaudeHubApp: App {
     // Both watched so the Launch With menu follows edits and choices.
     @AppStorage(LaunchProfiles.key) private var launchProfilesText = ""
     @AppStorage(LaunchProfiles.defaultKey) private var defaultLaunchProfile = ""
+    @AppStorage(TerminalManager.metalRendererKey) private var useMetal = false
     @AppStorage(SidebarOrder.key) private var sidebarOrder = SidebarOrder.fixed.rawValue
     @AppStorage(DarkTerminalScheme.key) private var darkScheme = DarkTerminalScheme.vsCode.rawValue
     @AppStorage(LightTerminalScheme.key) private var lightScheme = LightTerminalScheme.white.rawValue
@@ -168,6 +169,10 @@ struct ClaudeHubApp: App {
                 Toggle("Show Changes in Sidebar", isOn: $showChanges)
                 Toggle("Copy on Select", isOn: $copyOnSelect)
                 Toggle("Reopen Tabs at Launch", isOn: $reopenTabs)
+                Toggle("Metal Renderer", isOn: $useMetal)
+                    .onChange(of: useMetal) { _, value in
+                        TerminalManager.shared.setMetalRenderer(value)
+                    }
                 Button("Ignored Folders…") { IgnoredFolders.prompt() }
                 Picker("Sidebar Order", selection: $sidebarOrder) {
                     Text("Fixed (folders A–Z, sessions by start)").tag(SidebarOrder.fixed.rawValue)

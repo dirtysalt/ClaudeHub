@@ -467,6 +467,7 @@ final class TerminalManager: NSObject, ObservableObject {
         view.processDelegate = self
         view.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         applyTheme(to: view)
+        if Self.useMetalRenderer { try? view.setUseMetal(true) }
 
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
@@ -1322,6 +1323,24 @@ final class TerminalManager: NSObject, ObservableObject {
     }
 
     /// Re-theme cached terminals when the system appearance flips.
+    /// View → Metal Renderer: SwiftTerm's GPU drawing path. Off by default —
+    /// CoreGraphics is the one with no surprises — and it applies to the tabs
+    /// already open as well as the next ones.
+    static let metalRendererKey = "useMetalRenderer"
+
+    static var useMetalRenderer: Bool {
+        UserDefaults.standard.bool(forKey: metalRendererKey)
+    }
+
+    func setMetalRenderer(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.metalRendererKey)
+        for view in terminals.values {
+            try? view.setUseMetal(enabled)
+            view.needsDisplay = true
+        }
+        generation += 1
+    }
+
     private func refreshThemes() {
         for view in terminals.values {
             applyTheme(to: view)
