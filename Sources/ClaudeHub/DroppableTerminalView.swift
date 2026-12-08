@@ -21,10 +21,6 @@ final class DroppableTerminalView: LocalProcessTerminalView {
     /// to a shell it means quoted-insert, which is not something to send one
     /// on a guess.
     var takesImagePastes = false
-    /// Runs Cursor's agent: Shift+Enter, a tap in the input and the colours
-    /// all work a little differently there — see `TerminalManager`.
-    var isCursorAgent = false
-
     override init(frame: CGRect) {
         super.init(frame: frame)
         registerForDraggedTypes(Self.dragTypes)
@@ -53,12 +49,10 @@ final class DroppableTerminalView: LocalProcessTerminalView {
         UserDefaults.standard.object(forKey: copyOnSelectKey) as? Bool ?? true
     }
 
-    /// Selecting text copies it, the way iTerm2 does (and Cursor chats always
-    /// do). A tap that only moves the caret selects nothing, so the clipboard
-    /// stays as it was.
+    /// Selecting text copies it, the way iTerm2 does.
     override func mouseUp(with event: NSEvent) {
         super.mouseUp(with: event)
-        guard isCursorAgent || Self.copyOnSelect,
+        guard Self.copyOnSelect,
               let text = getSelection(), !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

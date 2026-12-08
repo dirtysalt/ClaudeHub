@@ -70,7 +70,6 @@ struct ClaudeHubApp: App {
     @StateObject private var accounts = AccountStore()
     @StateObject private var usage = UsageStore()
     @StateObject private var git = GitStore()
-    @StateObject private var cursorUsage = CursorUsageStore()
     @AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
     @AppStorage(DroppableTerminalView.copyOnSelectKey) private var copyOnSelect = true
     @AppStorage(TabsModel.reopenTabsKey) private var reopenTabs = true
@@ -96,7 +95,6 @@ struct ClaudeHubApp: App {
                 .environmentObject(accounts)
                 .environmentObject(usage)
                 .environmentObject(git)
-                .environmentObject(cursorUsage)
         }
         .defaultSize(width: 1200, height: 760)
         .commands {
@@ -196,10 +194,6 @@ struct ClaudeHubApp: App {
                 Divider()
             }
             CommandMenu("Claude") {
-                Button("Usage & Limits") { ClaudeCommands.send("/usage", tabs: tabs) }
-                    .keyboardShortcut("u", modifiers: .command)
-                    .disabled(!ClaudeCommands.canSend(tabs))
-                Button("Refresh Limits") { usage.refreshByHand() }
                 Button("Refresh Provider Quotas") { QuotaCommandStore.shared.refresh() }
                 Picker("Quota Refresh Interval", selection: $quotaRefreshInterval) {
                     ForEach(QuotaCommandStore.refreshIntervals, id: \.self) { minutes in
@@ -212,11 +206,6 @@ struct ClaudeHubApp: App {
                 Button("Quota Commands…") { QuotaCommandStore.prompt() }
                 Button("Account & Status") { ClaudeCommands.send("/status", tabs: tabs) }
                     .disabled(!ClaudeCommands.canSend(tabs))
-                Button("Context Left") { ClaudeCommands.send("/context", tabs: tabs) }
-                    .disabled(!ClaudeCommands.canSend(tabs))
-                Button("Model…") { ClaudeCommands.send("/model", tabs: tabs) }
-                    .disabled(!ClaudeCommands.canSend(tabs))
-
                 Divider()
 
                 Picker("Launch With", selection: Binding(
@@ -288,17 +277,6 @@ private struct NewItemCommands: View {
             NotificationCenter.default.post(name: .newClaudeSessionInFolder, object: nil)
         }
         .keyboardShortcut("n", modifiers: [.command, .shift])
-
-        Button("New Cursor Chat") {
-            tabs.openNewCursorChat()
-        }
-        .keyboardShortcut("n", modifiers: [.command, .control])
-        .disabled(!CursorAgent.isInstalled)
-
-        Button("New Cursor Chat in Folder…") {
-            NotificationCenter.default.post(name: .newCursorChatInFolder, object: nil)
-        }
-        .disabled(!CursorAgent.isInstalled)
 
         Button("New Terminal Tab") { tabs.openNewTab() }
             .keyboardShortcut("t", modifiers: .command)

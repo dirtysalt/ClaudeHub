@@ -108,8 +108,8 @@ struct QuickSwitcherView: View {
             case .tab(let tab):
                 ActivityDot(activity: TerminalManager.shared.activity(of: tab.id), size: 6)
                     .frame(width: 14)
-            case .session(let session):
-                Image(systemName: session.isCursor ? "cursorarrow.rays" : "text.bubble")
+            case .session:
+                Image(systemName: "text.bubble")
                     .font(.system(size: 10))
                     .foregroundStyle(selected ? Color.white.opacity(0.8) : .secondary)
                     .frame(width: 14)

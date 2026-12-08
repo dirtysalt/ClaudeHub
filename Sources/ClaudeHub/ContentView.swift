@@ -6,7 +6,6 @@ struct ContentView: View {
     @EnvironmentObject var accounts: AccountStore
     @EnvironmentObject var usage: UsageStore
     @EnvironmentObject var git: GitStore
-    @EnvironmentObject var cursorUsage: CursorUsageStore
     /// Which agent each conversation is currently on (see AgentLinks).
     @ObservedObject var agentLinks = AgentLinks.shared
     @State private var agentSwitchError: String?
@@ -255,12 +254,6 @@ struct ContentView: View {
         // Split in two on purpose: one chain carrying every observer defeats
         // the type-checker, and the error it gives says nothing about why.
         window
-        .onReceive(NotificationCenter.default.publisher(for: .cursorChatsChanged)) { _ in
-            store.refreshSoon(after: 1)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .newCursorChatInFolder)) { _ in
-            newCursorChatInChosenFolder()
-        }
         .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
             withAnimation(.easeOut(duration: 0.2)) {
                 columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
@@ -328,9 +321,6 @@ struct ContentView: View {
             git.startPolling()
             syncVisibleTabs()
             updates.check()
-            // Usage is not polled: reading it means starting a hidden claude
-            // session every couple of minutes, which is not worth a number in
-            // the sidebar. Claude → Usage & Limits still asks on demand.
         }
 
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -781,9 +771,7 @@ struct ContentView: View {
             }
             // A chat started a moment ago has no transcript to write to yet.
             .disabled(activeChat == nil)
-            .help(activeChat?.isCursor == true
-                  ? "Rename this chat — the name is kept in ClaudeHub; Cursor's own list keeps its name"
-                  : "Rename this chat")
+            .help("Rename this chat")
         }
     }
 
@@ -842,8 +830,7 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
             }
-            // zoetrope draws Claude Code transcripts; Cursor's are another shape.
-            .disabled(activeChat == nil || activeChat?.isCursor == true)
+            .disabled(activeChat == nil)
             .help("Watch this session as a flow graph, beside the conversation")
 
             Menu {
@@ -865,16 +852,10 @@ struct ContentView: View {
             Menu {
                 Section(TabsModel.folderName(tabs.currentFolder)) {
                     Button("New Claude Session") { newSession() }
-                    if CursorAgent.isInstalled {
-                        Button("New Cursor Chat") { newCursorChat() }
-                    }
                     Button("New Terminal") { tabs.openNewTab() }
                 }
                 Divider()
                 Button("New Claude Session in Folder…") { newSessionInChosenFolder() }
-                if CursorAgent.isInstalled {
-                    Button("New Cursor Chat in Folder…") { newCursorChatInChosenFolder() }
-                }
                 if !store.projects.isEmpty {
                     Section("Start in project") {
                         ForEach(store.projects.prefix(10)) { project in
@@ -922,7 +903,7 @@ struct ContentView: View {
                 paneStack
             }
             .navigationTitle(tab.title)
-            .navigationSubtitle(tab.isCursor ? "\(tab.cwd) · Cursor" : tab.cwd)
+            .navigationSubtitle(tab.cwd)
             .modifier(HidesTitle(hidden: isRenaming(tab)))
             // Going to another tab is clicking elsewhere too.
             .onChange(of: tab.id) { _, _ in commitRename() }
@@ -937,9 +918,6 @@ struct ContentView: View {
                         .buttonStyle(.borderedProminent)
                     if let recent = store.projects.first {
                         Button("New Session in \(recent.name)") { newSession(in: recent.path) }
-                    }
-                    if CursorAgent.isInstalled {
-                        Button("New Cursor Chat…") { newCursorChatInChosenFolder() }
                     }
                 }
             }
@@ -1010,40 +988,21 @@ struct ContentView: View {
         newSession(in: url.path)
     }
 
-    /// ⌃⌘N — a Cursor chat on whatever model `/model` last chose in one.
-    private func newCursorChat(in folder: String? = nil) {
-        tabs.openNewCursorChat(cwd: folder)
-    }
-
-    private func newCursorChatInChosenFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.message = "Choose the folder for the new Cursor chat"
-        panel.prompt = "Start Chat"
-        panel.directoryURL = URL(fileURLWithPath: tabs.currentFolder)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        newCursorChat(in: url.path)
-    }
-
     // MARK: - Menus
 
     @ViewBuilder
     private func sessionMenu(_ session: ClaudeSession) -> some View {
-        if !session.isCursor {
-            let current = agentLinks.currentAgent(forClaude: session.id)
-            if current != .claude {
-                Button("Continue in Claude") { handOver(session, to: .claude) }
-                    .disabled(isSwitchingAgent)
-            }
-            if current != .opencode {
-                Button("Continue in OpenCode") { handOver(session, to: .opencode) }
-                    .disabled(isSwitchingAgent || OpenCodeTranscript.executable == nil)
-            }
-            Divider()
+        let current = agentLinks.currentAgent(forClaude: session.id)
+        if current != .claude {
+            Button("Continue in Claude") { handOver(session, to: .claude) }
+                .disabled(isSwitchingAgent)
         }
-        if !session.isCursor, agentLinks.currentAgent(forClaude: session.id) == .claude,
+        if current != .opencode {
+            Button("Continue in OpenCode") { handOver(session, to: .opencode) }
+                .disabled(isSwitchingAgent || OpenCodeTranscript.executable == nil)
+        }
+        Divider()
+        if agentLinks.currentAgent(forClaude: session.id) == .claude,
            !accounts.tokenProfiles.isEmpty {
             Menu("Resume as") {
                 ForEach(accounts.tokenProfiles, id: \.self) { profile in
@@ -1059,7 +1018,7 @@ struct ContentView: View {
             }
             Divider()
         }
-        if !session.isCursor, agentLinks.currentAgent(forClaude: session.id) == .claude,
+        if agentLinks.currentAgent(forClaude: session.id) == .claude,
            !launchChoices.isEmpty {
             Menu("Resume With") {
                 ForEach(launchChoices) { profile in
@@ -1075,23 +1034,18 @@ struct ContentView: View {
         }
         Divider()
         Button("New Session in This Folder") { newSession(in: session.cwd) }
-        if CursorAgent.isInstalled {
-            Button("New Cursor Chat in This Folder") { newCursorChat(in: session.cwd) }
-        }
         Button("New Terminal in This Folder") { tabs.openNewTab(cwd: session.cwd) }
         Divider()
-        if !session.isCursor {
-            Button("Watch as Flow Graph") { openGraph(session, alongside: false) }
-            Button("Watch Alongside") { openGraph(session, alongside: true) }
-            Divider()
-        }
+        Button("Watch as Flow Graph") { openGraph(session, alongside: false) }
+        Button("Watch Alongside") { openGraph(session, alongside: true) }
+        Divider()
         if Self.vsCodeURL != nil {
             Button("Open in VS Code") { openInVSCode(session.cwd) }
         }
-        if CursorAgent.editorURL != nil {
-            Button("Open in Cursor") { CursorAgent.openInEditor(session.cwd) }
+        if CursorEditor.applicationURL != nil {
+            Button("Open in Cursor") { CursorEditor.open(session.cwd) }
         }
-        if !session.isCursor, ITerm2.isInstalled {
+        if ITerm2.isInstalled {
             Button("Open in iTerm2") { openInITerm2(session) }
         }
         Button("Open in Terminal.app") { openInTerminalApp(session) }
@@ -1139,16 +1093,13 @@ struct ContentView: View {
                 }
             }
         }
-        if CursorAgent.isInstalled {
-            Button("New Cursor Chat in This Project") { newCursorChat(in: project.path) }
-        }
         Button("New Terminal in This Project") { tabs.openNewTab(cwd: project.path) }
         Divider()
         if Self.vsCodeURL != nil {
             Button("Open in VS Code") { openInVSCode(project.path) }
         }
-        if CursorAgent.editorURL != nil {
-            Button("Open in Cursor") { CursorAgent.openInEditor(project.path) }
+        if CursorEditor.applicationURL != nil {
+            Button("Open in Cursor") { CursorEditor.open(project.path) }
         }
         Button("Reveal in Finder") {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.path)
@@ -1182,8 +1133,7 @@ struct ContentView: View {
     }
 
     private var deleteMessage: String {
-        // The tab is not always named after the chat — a Cursor tab, or one
-        // running as another account — so it is found by the chat it holds.
+        // The tab may be running as another account, so find it by the chat it holds.
         let running = pendingDeletion.filter { session in
             tabs.tab(forSessionID: session.id).map { terminalManager.isRunning($0.id) } ?? false
         }.count
@@ -1252,7 +1202,6 @@ struct ContentView: View {
     /// into its own pane beside the conversation. A running session is
     /// followed at its live edge; a finished one replays from the start.
     private func openGraph(_ session: ClaudeSession, alongside: Bool) {
-        guard !session.isCursor else { return }
         let command: String
         if let zoe = TerminalManager.shared.zoePath {
             let running = tabs.tab(forSessionID: session.id)
@@ -1299,16 +1248,10 @@ struct ContentView: View {
             .appendingPathComponent("Library/Application Support/ClaudeHub")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let script = folder.appendingPathComponent("resume-\(session.id).command")
-        // Cursor's agent runs on its own sign-in there (`cursor-agent login`):
-        // the editor's token is handed to tabs in this window, never written
-        // into a file.
-        let resume = session.isCursor
-            ? CursorAgent.command(chat: session.id) ?? "echo 'The Cursor agent is not installed.'"
-            : "exec \(session.resumeCommand)"
         let body = """
         #!/bin/zsh
         cd \(ClaudeSession.shellQuote(session.cwd)) || exit 1
-        \(resume)
+        exec \(session.resumeCommand)
         """
         do {
             try body.write(to: script, atomically: true, encoding: .utf8)
@@ -1362,11 +1305,7 @@ private struct TabStrip: View {
                             splitOff: { tabs.splitOff(tab.id) },
                             canSplit: tabs.canSplit,
                             restart: {
-                                if tab.isCursor {
-                                    tabs.restartCursorChat(tab.id)
-                                } else {
-                                    terminalManager.relaunch(tab)
-                                }
+                                terminalManager.relaunch(tab)
                             },
                             close: { tabs.close(tab.id) }
                         )
@@ -1671,7 +1610,6 @@ private struct TabChip: View {
     @State private var hovering = false
 
     private var runsAs: String {
-        if tab.isCursor { return "Cursor chat" }
         return account.map { "Running as \($0)" } ?? "Running as the signed-in account"
     }
 
@@ -1748,11 +1686,6 @@ private struct TabChip: View {
                     .opacity(isActive || hasFocus || activity.pulses ? 1 : 0.55)
             } else {
                 Image(systemName: "terminal")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            if tab.isCursor {
-                Image(systemName: "cursorarrow")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
             }
@@ -2106,7 +2039,6 @@ private struct AgentTag: View {
         switch agent {
         case .claude: return .orange
         case .opencode: return .blue
-        case .cursor: return .purple
         }
     }
 }
@@ -2122,15 +2054,7 @@ private struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Group {
-                if session.isCursor {
-                    Image(systemName: "cursorarrow.rays")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    AgentTag(agent: agent)
-                }
-            }
+            AgentTag(agent: agent)
             .frame(width: 16)
             .padding(.leading, 12)
             VStack(alignment: .leading, spacing: 2) {
@@ -2149,13 +2073,6 @@ private struct SessionRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            // A Cursor chat among Claude's, in the same project.
-            if session.isCursor {
-                Image(systemName: "cursorarrow")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .help("Cursor chat")
-            }
             // Says why this chat is sitting above older work it did not out-run.
             if isPinned {
                 Image(systemName: "pin.fill")

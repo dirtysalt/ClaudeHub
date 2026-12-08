@@ -544,17 +544,6 @@ final class UsageStore: ObservableObject {
         refresh()
     }
 
-    /// The ↻ button: try again even for an account that said it has none.
-    func refreshByHand() {
-        limitsUnavailable = false
-        errorMessage = nil
-        signedInError = nil
-        retries = 0
-        lastProbeAt = nil
-        endRest()
-        refresh()
-    }
-
     private static func screenText(of view: LocalProcessTerminalView) -> String {
         let terminal = view.getTerminal()
         var lines: [String] = []

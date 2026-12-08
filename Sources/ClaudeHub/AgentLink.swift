@@ -340,8 +340,6 @@ final class AgentLinks: ObservableObject {
                 }
                 added = Array(turns.dropFirst(conversation.shared))
             case .claude: break
-            case .cursor:
-                throw AgentLinkError(message: "Cursor handoff is not supported.")
             }
             let merged = original + added
             guard !merged.isEmpty else {
@@ -356,8 +354,6 @@ final class AgentLinks: ObservableObject {
             case .claude:
                 id = claudeID
                 conversation.current = "claude"
-            case .cursor:
-                throw AgentLinkError(message: "Cursor handoff is not supported.")
             }
             if !added.isEmpty {
                 guard ClaudeTranscript.append(added, to: url, sessionID: claudeID, cwd: cwd) != nil else {

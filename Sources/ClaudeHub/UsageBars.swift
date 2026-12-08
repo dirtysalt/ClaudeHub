@@ -19,7 +19,7 @@ struct UsageReadout: Equatable {
 }
 
 /// The 5-hour and weekly limits, always on screen in the sidebar footer —
-/// and, in the same shape, the Cursor plan's two pools above them.
+/// in the same shape as the provider quota readouts.
 struct UsageBars: View {
     let readout: UsageReadout
     /// False when the footer's account chip already names this account.

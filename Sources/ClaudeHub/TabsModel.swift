@@ -9,7 +9,6 @@ enum TerminalTabKind: Hashable {
     case command([String])   // one-shot `claude <args…>`, e.g. auth login
     case script(String)      // one-shot shell command, e.g. `git diff`
     case diff(String)        // the changes in a repository, side by side
-    case cursor(String?)     // `cursor-agent --resume <chat-id>`, or a fresh chat until it has one
     case opencode(String)    // `opencode --session <session-id>`
 }
 
@@ -17,7 +16,6 @@ struct TerminalTab: Identifiable, Hashable {
     let id: String              // session UUID for Claude sessions, "sh-…"/"cmd-…" otherwise
     var title: String
     let cwd: String
-    /// Settles once for a new Cursor chat, when the agent has picked its id.
     var kind: TerminalTabKind
     /// Runs as this saved account instead of the signed-in one (see TokenStore).
     var profile: String? = nil
@@ -40,7 +38,6 @@ struct TerminalTab: Identifiable, Hashable {
     var sessionID: String? {
         switch kind {
         case .resume(let id), .newSession(let id): return id
-        case .cursor(let id): return id
         case .opencode(let id): return id
         case .shell, .command, .script, .diff: return nil
         }
@@ -57,13 +54,8 @@ struct TerminalTab: Identifiable, Hashable {
     var isConversation: Bool {
         switch kind {
         case .resume, .newSession: return true
-        case .shell, .command, .script, .diff, .cursor, .opencode: return false
+        case .shell, .command, .script, .diff, .opencode: return false
         }
-    }
-
-    var isCursor: Bool {
-        if case .cursor = kind { return true }
-        return false
     }
 
     var isOpenCode: Bool {
@@ -72,7 +64,7 @@ struct TerminalTab: Identifiable, Hashable {
     }
 
     /// A conversation tab, rather than a shell or a one-shot command.
-    var isChat: Bool { isConversation || isCursor || isOpenCode }
+    var isChat: Bool { isConversation || isOpenCode }
 }
 
 final class TabsModel: ObservableObject {
@@ -112,7 +104,8 @@ final class TabsModel: ObservableObject {
         var title: String
         var cwd: String
         var sessionID: String
-        var isCursor: Bool
+        // Old saved Cursor tabs are skipped during restore.
+        var isCursor: Bool?
         var profile: String?
         var pinnedToSignedIn: Bool
         var isActive: Bool
@@ -127,7 +120,7 @@ final class TabsModel: ObservableObject {
             guard let tab = tabs.first(where: { $0.id == id }),
                   tab.isChat, let session = tab.sessionID else { return nil }
             return SavedTab(title: tab.chatName ?? tab.title, cwd: tab.cwd, sessionID: session,
-                            isCursor: tab.isCursor, profile: tab.profile,
+                            profile: tab.profile,
                             pinnedToSignedIn: tab.pinnedToSignedIn, isActive: id == activeTabID,
                             launchProfile: tab.launchProfile,
                             agent: tab.isOpenCode ? "opencode" : nil)
@@ -146,9 +139,8 @@ final class TabsModel: ObservableObject {
         var active: String?
         for entry in saved {
             let tab: TerminalTab
-            if entry.isCursor {
-                tab = TerminalTab(id: "cursor-\(entry.sessionID)", title: entry.title, cwd: entry.cwd,
-                                  kind: .cursor(entry.sessionID), chatName: entry.title)
+            if entry.isCursor == true {
+                continue
             } else if entry.agent == "opencode" {
                 tab = TerminalTab(id: "opencode-\(entry.sessionID)", title: entry.title, cwd: entry.cwd,
                                   kind: .opencode(entry.sessionID), chatName: entry.title)
@@ -195,7 +187,6 @@ final class TabsModel: ObservableObject {
 
     func openSession(_ session: ClaudeSession, profile: String? = nil, signedIn: Bool = false,
                      launch: String? = nil) {
-        if session.isCursor { return openCursorChat(session) }
         // The sidebar keeps the Claude id; open the agent it was last on.
         if launch == nil, let conversation = AgentLinks.shared.conversation(forClaude: session.id) {
             if conversation.currentAgent == .opencode, let id = conversation.openCodeID {
@@ -264,83 +255,11 @@ final class TabsModel: ObservableObject {
         ))
     }
 
-    // MARK: - Cursor
-
-    /// Resumes a Cursor chat, or brings forward the tab it is already in.
-    func openCursorChat(_ session: ClaudeSession) {
-        if let open = tab(forSessionID: session.id) { return show(open.id) }
-        append(TerminalTab(
-            id: "cursor-\(session.id)",
-            title: session.title,
-            cwd: session.cwd,
-            kind: .cursor(session.id),
-            chatName: session.title
-        ))
-    }
-
     /// Opens or brings forward the native OpenCode session.
     func openOpenCodeSession(id: String, title: String, cwd: String) {
         let tabID = "opencode-\(id)"
         if tabs.contains(where: { $0.id == tabID }) { return show(tabID) }
         append(TerminalTab(id: tabID, title: title, cwd: cwd, kind: .opencode(id), chatName: title))
-    }
-
-    /// ⌃⌘N: a fresh Cursor chat in `cwd` (the current folder by default).
-    func openNewCursorChat(cwd: String? = nil) {
-        let folder = cwd ?? currentFolder
-        append(TerminalTab(
-            id: "cursor-new-\(UUID().uuidString)",
-            title: "New Cursor chat · \(Self.folderName(folder))",
-            cwd: folder,
-            kind: .cursor(nil),
-            hasProvisionalTitle: true
-        ))
-        watchForCursorChats()
-    }
-
-    /// A new Cursor chat restarted is another new chat, which the tab has to
-    /// go and find again.
-    func restartCursorChat(_ id: String) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }), tabs[index].isCursor else { return }
-        TerminalManager.shared.relaunch(tabs[index])
-        if tabs[index].kind == .cursor(nil) { watchForCursorChats() }
-    }
-
-    private var cursorClaimTimer: Timer?
-
-    /// A new Cursor tab learns which chat it is from the folder the agent
-    /// creates for it — see `CursorAgent.newChat`. Checked each second while a
-    /// tab is still waiting, and given up on after a minute: an agent that has
-    /// not written its chat by then is not going to.
-    private func watchForCursorChats() {
-        guard cursorClaimTimer == nil else { return }
-        cursorClaimTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.claimCursorChats()
-        }
-    }
-
-    private func claimCursorChats() {
-        var taken = Set(tabs.compactMap(\.sessionID))
-        var waiting = false
-        for tab in tabs where tab.kind == .cursor(nil) {
-            // Not on screen yet, so not started: its chat does not exist.
-            guard let started = TerminalManager.shared.launchDate(of: tab.id) else {
-                waiting = true
-                continue
-            }
-            guard Date().timeIntervalSince(started) < 60 else { continue }
-            waiting = true
-            guard let chat = CursorAgent.newChat(in: tab.cwd, since: started, excluding: taken),
-                  let index = tabs.firstIndex(where: { $0.id == tab.id }) else { continue }
-            taken.insert(chat)
-            tabs[index].kind = .cursor(chat)
-            publishOpenSessions()
-            NotificationCenter.default.post(name: .cursorChatsChanged, object: nil)
-        }
-        if !waiting {
-            cursorClaimTimer?.invalidate()
-            cursorClaimTimer = nil
-        }
     }
 
     /// ⌘T: plain shell tab in `cwd` (the current folder by default).
