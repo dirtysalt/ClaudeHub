@@ -72,7 +72,6 @@ struct ClaudeHubApp: App {
     @StateObject private var git = GitStore()
     @StateObject private var cursorUsage = CursorUsageStore()
     @AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
-    @AppStorage("showChangesInSidebar") private var showChanges = false
     @AppStorage(DroppableTerminalView.copyOnSelectKey) private var copyOnSelect = true
     @AppStorage(TabsModel.reopenTabsKey) private var reopenTabs = true
     // Both watched so the Launch With menu follows edits and choices.
@@ -82,6 +81,7 @@ struct ClaudeHubApp: App {
     @AppStorage(SidebarOrder.key) private var sidebarOrder = SidebarOrder.fixed.rawValue
     @AppStorage(DarkTerminalScheme.key) private var darkScheme = DarkTerminalScheme.vsCode.rawValue
     @AppStorage(LightTerminalScheme.key) private var lightScheme = LightTerminalScheme.white.rawValue
+    @AppStorage(QuotaCommandStore.refreshIntervalKey) private var quotaRefreshInterval = 5
 
     init() {
         AppAppearance.apply(UserDefaults.standard.string(forKey: AppAppearance.key)
@@ -166,7 +166,6 @@ struct ClaudeHubApp: App {
                     Text("Dark").tag(AppAppearance.dark.rawValue)
                 }
                 .onChange(of: appearance) { _, value in AppAppearance.apply(value) }
-                Toggle("Show Changes in Sidebar", isOn: $showChanges)
                 Toggle("Copy on Select", isOn: $copyOnSelect)
                 Toggle("Reopen Tabs at Launch", isOn: $reopenTabs)
                 Toggle("Metal Renderer", isOn: $useMetal)
@@ -201,6 +200,16 @@ struct ClaudeHubApp: App {
                     .keyboardShortcut("u", modifiers: .command)
                     .disabled(!ClaudeCommands.canSend(tabs))
                 Button("Refresh Limits") { usage.refreshByHand() }
+                Button("Refresh Provider Quotas") { QuotaCommandStore.shared.refresh() }
+                Picker("Quota Refresh Interval", selection: $quotaRefreshInterval) {
+                    ForEach(QuotaCommandStore.refreshIntervals, id: \.self) { minutes in
+                        Text("\(minutes) minute\(minutes == 1 ? "" : "s")").tag(minutes)
+                    }
+                }
+                .onChange(of: quotaRefreshInterval) { _, minutes in
+                    QuotaCommandStore.shared.configurePolling(minutes: minutes)
+                }
+                Button("Quota Commands…") { QuotaCommandStore.prompt() }
                 Button("Account & Status") { ClaudeCommands.send("/status", tabs: tabs) }
                     .disabled(!ClaudeCommands.canSend(tabs))
                 Button("Context Left") { ClaudeCommands.send("/context", tabs: tabs) }
@@ -347,4 +356,3 @@ enum AppRestart {
         helper.terminate()
     }
 }
-

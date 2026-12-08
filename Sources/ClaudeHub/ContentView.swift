@@ -50,9 +50,6 @@ struct ContentView: View {
 
     @AppStorage(SidebarOrder.key) private var sidebarOrder = SidebarOrder.fixed.rawValue
     /// The sidebar's Changes section, folded unless you open it.
-    @AppStorage("changesExpanded") private var changesExpanded = false
-    /// View → Show Changes in Sidebar. Off by default.
-    @AppStorage("showChangesInSidebar") private var showChanges = false
 
     /// Sessions the sidebar leaves out right now — hidden by hand or by an
     /// ignored folder — for the eye button.
@@ -327,6 +324,7 @@ struct ContentView: View {
             // Every saved account's limits, not just the active one: the menu
             // is where you decide which account to go to next.
             accounts.startLimitPolling()
+            QuotaCommandStore.shared.startPolling()
             git.startPolling()
             syncVisibleTabs()
             updates.check()
@@ -510,51 +508,6 @@ struct ContentView: View {
                     .padding(.leading, CGFloat(row.depth) * 14)
             }
 
-            if showChanges, !git.dirtyRepos.isEmpty {
-                // Not selectable: the sidebar's selection is a session, and a
-                // repository row painted in selection blue turns a list of file
-                // names into something you cannot read.
-                Group {
-                    // Its own section below a rule, folded by default: most of
-                    // the time the sidebar is for sessions, and the changes
-                    // are a glance away when wanted.
-                    Divider()
-                        .padding(.top, 6)
-                    ChangesHeader(count: git.dirtyRepos.count,
-                                  files: git.dirtyRepos.reduce(0) { $0 + $1.pending },
-                                  isExpanded: changesExpanded) {
-                        withAnimation(.easeOut(duration: 0.18)) { changesExpanded.toggle() }
-                    }
-                    if changesExpanded {
-                        ForEach(git.dirtyRepos) { repo in
-                            RepoRow(
-                                repo: repo,
-                                newSession: {
-                                    tabs.openNewSession(cwd: repo.root)
-                                    store.refreshSoon()
-                                },
-                                openInEditor: { openInVSCode(repo.root) },
-                                openFile: { path in
-                                    openInVSCode((repo.root as NSString).appendingPathComponent(path))
-                                },
-                                showDiff: { tabs.openDiff(root: repo.root) },
-                                showRawDiff: {
-                                    tabs.openScript(
-                                        "git -c color.ui=always status --short; echo; git -c color.ui=always diff HEAD",
-                                        title: "git diff · \(repo.name)",
-                                        cwd: repo.root
-                                    )
-                                },
-                                reveal: {
-                                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: repo.root)
-                                },
-                                canOpenInEditor: Self.vsCodeURL != nil
-                            )
-                        }
-                    }
-                }
-                .selectionDisabled()
-            }
         }
         .listStyle(.sidebar)
         .onDeleteCommand { requestDeletionOfSelection() }
@@ -598,9 +551,10 @@ struct ContentView: View {
                           ? "Hide the \(hiddenSessionCount) hidden sessions again"
                           : "Show \(hiddenSessionCount) hidden sessions")
                 }
-            }
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                QuotaSidebarView(store: QuotaCommandStore.shared)
             }
             .background(.bar)
         }
