@@ -20,6 +20,9 @@ struct ContentView: View {
     @State private var showMCPManager = false
     @State private var showQuickSwitcher = false
     @State private var showHiddenSessions = false
+    @State private var terminalPanelVisible = false
+    @State private var terminalPanelTabs: [String: TerminalTab] = [:]
+    @State private var terminalPanelTab: TerminalTab?
     /// Watched only so the list redraws when View → Ignored Folders… saves;
     /// the filter itself asks `SessionStore.isHidden`.
     @AppStorage(IgnoredFolders.key) private var ignoredFolders = IgnoredFolders.defaultsText
@@ -254,6 +257,12 @@ struct ContentView: View {
         // Split in two on purpose: one chain carrying every observer defeats
         // the type-checker, and the error it gives says nothing about why.
         window
+        .onReceive(NotificationCenter.default.publisher(for: .toggleTerminalPanel)) { _ in
+            toggleTerminalPanel()
+        }
+        .onChange(of: tabs.currentFolder) { _, cwd in
+            if terminalPanelVisible { selectTerminalPanel(for: cwd) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
             withAnimation(.easeOut(duration: 0.2)) {
                 columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
@@ -807,6 +816,31 @@ struct ContentView: View {
         DispatchQueue.main.async { terminal.window?.makeFirstResponder(terminal) }
     }
 
+    private func toggleTerminalPanel() {
+        if terminalPanelVisible {
+            terminalPanelVisible = false
+            focusActiveTerminal()
+            return
+        }
+        selectTerminalPanel(for: tabs.currentFolder)
+        terminalPanelVisible = true
+    }
+
+    private func selectTerminalPanel(for cwd: String) {
+        if let existing = terminalPanelTabs[cwd] {
+            terminalPanelTab = existing
+            return
+        }
+        let tab = TerminalTab(
+            id: "integrated-terminal-\(UUID().uuidString)",
+            title: "Terminal",
+            cwd: cwd,
+            kind: .shell
+        )
+        terminalPanelTabs[cwd] = tab
+        terminalPanelTab = tab
+    }
+
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
         if tabs.activeTab?.isChat == true {
@@ -901,6 +935,45 @@ struct ContentView: View {
                     Divider()
                 }
                 paneStack
+                if terminalPanelVisible, let panelTab = terminalPanelTab {
+                    Divider()
+                    HStack(spacing: 7) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("Terminal")
+                            .font(.caption.weight(.semibold))
+                        Text(panelTab.cwd)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button {
+                            terminalManager.relaunch(panelTab)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Restart Terminal")
+                        Button {
+                            toggleTerminalPanel()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Hide Terminal (⌃`)")
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 27)
+                    .background(.bar)
+                    TerminalHostView(tab: panelTab,
+                                     generation: terminalManager.generation,
+                                     isFocused: true)
+                        .frame(height: 220)
+                        .background(terminalBackground)
+                }
             }
             .navigationTitle(tab.title)
             .navigationSubtitle(tab.cwd)

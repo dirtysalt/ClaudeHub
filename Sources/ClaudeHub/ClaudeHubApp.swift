@@ -18,6 +18,7 @@ extension Notification.Name {
     /// A notification banner was clicked: bring that session forward.
     static let focusTab = Notification.Name("ClaudeHub.focusTab")
     static let toggleSidebar = Notification.Name("ClaudeHub.toggleSidebar")
+    static let toggleTerminalPanel = Notification.Name("ClaudeHub.toggleTerminalPanel")
     /// ⌘P: search the open tabs and jump to one.
     static let showQuickSwitcher = Notification.Name("ClaudeHub.showQuickSwitcher")
 }
@@ -227,6 +228,12 @@ struct ClaudeHubApp: App {
                 .keyboardShortcut("l", modifiers: [.command, .shift])
 
                 AccountItems(accounts: accounts, tabs: tabs, usage: usage)
+            }
+            CommandMenu("Terminal") {
+                Button("Toggle Terminal") {
+                    NotificationCenter.default.post(name: .toggleTerminalPanel, object: nil)
+                }
+                .keyboardShortcut("`", modifiers: .control)
             }
             CommandMenu("Tabs") {
                 Button("Quick Switch…") {
