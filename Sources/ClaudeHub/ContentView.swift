@@ -263,6 +263,9 @@ struct ContentView: View {
         .onChange(of: tabs.currentFolder) { _, cwd in
             if terminalPanelVisible { selectTerminalPanel(for: cwd) }
         }
+        .onChange(of: terminalManager.generation) { _, _ in
+            closeExitedTerminalPanels()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
             withAnimation(.easeOut(duration: 0.2)) {
                 columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
@@ -839,6 +842,26 @@ struct ContentView: View {
         )
         terminalPanelTabs[cwd] = tab
         terminalPanelTab = tab
+    }
+
+    private func closeExitedTerminalPanels() {
+        let exited = terminalPanelTabs.filter { terminalManager.isDead($0.value.id) }
+        for (cwd, tab) in exited {
+            terminalPanelTabs[cwd] = nil
+            if terminalPanelTab?.id == tab.id {
+                terminalPanelTab = nil
+                terminalPanelVisible = false
+            }
+            terminalManager.closeTerminal(for: tab.id)
+        }
+
+        let exitedShellTabs = tabs.tabs.compactMap { tab -> String? in
+            guard case .shell = tab.kind, terminalManager.isDead(tab.id) else { return nil }
+            return tab.id
+        }
+        for id in exitedShellTabs {
+            tabs.close(id)
+        }
     }
 
     @ToolbarContentBuilder
