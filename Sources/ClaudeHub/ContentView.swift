@@ -1129,6 +1129,11 @@ struct ContentView: View {
             Button("Pin Chat to Top") { store.setPinned(session, true) }
         }
         Divider()
+        Button("Copy Session ID") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(session.id, forType: .string)
+        }
+        .help("Copy this ID to share the session with another agent")
         Button("New Session in This Folder") { newSession(in: session.cwd) }
         Button("New Terminal in This Folder") { tabs.openNewTab(cwd: session.cwd) }
         Divider()
