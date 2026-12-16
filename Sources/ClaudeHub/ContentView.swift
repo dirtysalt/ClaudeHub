@@ -1326,19 +1326,12 @@ struct ContentView: View {
                                 configuration: NSWorkspace.OpenConfiguration())
     }
 
-    /// Switches to the iTerm2 session running this conversation, or resumes it
-    /// in a new iTerm2 tab.
+    /// Opens a new iTerm2 shell in the session's project directory.
     private func openInITerm2(_ session: ClaudeSession) {
-        // Two `claude` processes on one conversation write over each other's
-        // transcript, so a conversation running here stays here.
-        if let tab = tabs.tab(forSessionID: session.id), terminalManager.isRunning(tab.id) {
-            iTermError = "“\(session.title)” is running in a ClaudeHub tab. Close that tab first, then open it in iTerm2."
-            return
-        }
         ITerm2.open(session) { error in iTermError = error }
     }
 
-    /// Opens the session in Terminal.app by handing it a `.command` file.
+    /// Opens a new shell in the session's project directory via a `.command` file.
     ///
     /// This used to drive Terminal with AppleScript, which needs an automation
     /// grant macOS will not give an ad-hoc signed app without a prompt — and
@@ -1352,7 +1345,7 @@ struct ContentView: View {
         let body = """
         #!/bin/zsh
         cd \(ClaudeSession.shellQuote(session.cwd)) || exit 1
-        exec \(session.resumeCommand)
+        exec zsh -l
         """
         do {
             try body.write(to: script, atomically: true, encoding: .utf8)
