@@ -479,9 +479,16 @@ struct ContentView: View {
 
     @ViewBuilder
     private func folderMenu(path: String, label: String, sessions: [ClaudeSession]) -> some View {
+        Button("New Terminal Tab in This Folder") { tabs.openNewTab(cwd: path) }
+        Button("New iTerm2 Tab in This Folder") { tabs.openNewTab(cwd: path) }
+        Divider()
         Button("Reveal in Finder") {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
         }
+        if ITerm2.isInstalled {
+            Button("Open in iTerm2") { openInITerm2(path) }
+        }
+        Button("Open in Terminal.app") { openInTerminalApp(path) }
         Button("Copy Path") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(path, forType: .string)
@@ -909,7 +916,8 @@ struct ContentView: View {
             Menu {
                 Section(TabsModel.folderName(tabs.currentFolder)) {
                     Button("New Claude Session") { newSession() }
-                    Button("New Terminal") { tabs.openNewTab() }
+                    Button("New Terminal Tab") { tabs.openNewTab() }
+                    Button("New iTerm2 Tab") { tabs.openNewTab() }
                 }
                 Divider()
                 Button("New Claude Session in Folder…") { newSessionInChosenFolder() }
@@ -1135,7 +1143,8 @@ struct ContentView: View {
         }
         .help("Copy this ID to share the session with another agent")
         Button("New Session in This Folder") { newSession(in: session.cwd) }
-        Button("New Terminal in This Folder") { tabs.openNewTab(cwd: session.cwd) }
+        Button("New Terminal Tab in This Folder") { tabs.openNewTab(cwd: session.cwd) }
+        Button("New iTerm2 Tab in This Folder") { tabs.openNewTab(cwd: session.cwd) }
         Divider()
         Button("Watch as Flow Graph") { openGraph(session, alongside: false) }
         Button("Watch Alongside") { openGraph(session, alongside: true) }
@@ -1147,9 +1156,9 @@ struct ContentView: View {
             Button("Open in Cursor") { CursorEditor.open(session.cwd) }
         }
         if ITerm2.isInstalled {
-            Button("Open in iTerm2") { openInITerm2(session) }
+            Button("Open in iTerm2") { openInITerm2(session.cwd) }
         }
-        Button("Open in Terminal.app") { openInTerminalApp(session) }
+        Button("Open in Terminal.app") { openInTerminalApp(session.cwd) }
         Button("Reveal Folder in Finder") {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: session.cwd)
         }
@@ -1194,7 +1203,8 @@ struct ContentView: View {
                 }
             }
         }
-        Button("New Terminal in This Project") { tabs.openNewTab(cwd: project.path) }
+        Button("New Terminal Tab in This Project") { tabs.openNewTab(cwd: project.path) }
+        Button("New iTerm2 Tab in This Project") { tabs.openNewTab(cwd: project.path) }
         Divider()
         if Self.vsCodeURL != nil {
             Button("Open in VS Code") { openInVSCode(project.path) }
@@ -1202,6 +1212,10 @@ struct ContentView: View {
         if CursorEditor.applicationURL != nil {
             Button("Open in Cursor") { CursorEditor.open(project.path) }
         }
+        if ITerm2.isInstalled {
+            Button("Open in iTerm2") { openInITerm2(project.path) }
+        }
+        Button("Open in Terminal.app") { openInTerminalApp(project.path) }
         Button("Reveal in Finder") {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.path)
         }
@@ -1327,8 +1341,8 @@ struct ContentView: View {
     }
 
     /// Opens a new iTerm2 shell in the session's project directory.
-    private func openInITerm2(_ session: ClaudeSession) {
-        ITerm2.open(session) { error in iTermError = error }
+    private func openInITerm2(_ directory: String) {
+        ITerm2.open(directory: directory) { error in iTermError = error }
     }
 
     /// Opens a new shell in the session's project directory via a `.command` file.
@@ -1337,14 +1351,14 @@ struct ContentView: View {
     /// grant macOS will not give an ad-hoc signed app without a prompt — and
     /// when it was refused, the menu item simply did nothing. A double-clickable
     /// script needs no permission at all: Terminal is what opens `.command`.
-    private func openInTerminalApp(_ session: ClaudeSession) {
+    private func openInTerminalApp(_ directory: String) {
         let folder = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/ClaudeHub")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let script = folder.appendingPathComponent("resume-\(session.id).command")
+        let script = folder.appendingPathComponent("open-directory-\(UUID().uuidString).command")
         let body = """
         #!/bin/zsh
-        cd \(ClaudeSession.shellQuote(session.cwd)) || exit 1
+        cd \(ClaudeSession.shellQuote(directory)) || exit 1
         exec zsh -l
         """
         do {

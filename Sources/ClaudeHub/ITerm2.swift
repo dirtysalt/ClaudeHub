@@ -12,9 +12,9 @@ enum ITerm2 {
     static var isInstalled: Bool { appURL != nil }
 
     /// Runs off the main thread; `done` gets an error message, or nil, on main.
-    static func open(_ session: ClaudeSession, done: @escaping (String?) -> Void) {
+    static func open(directory: String, done: @escaping (String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let command = "cd \(ClaudeSession.shellQuote(session.cwd))"
+            let command = "cd \(ClaudeSession.shellQuote(directory))"
             let error = run(script(opening: command))
             DispatchQueue.main.async { done(error) }
         }
