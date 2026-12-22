@@ -351,14 +351,28 @@ final class SessionStore: ObservableObject {
             ?? lastTimestamp(in: body, partial: partial, answersOnly: false)
             ?? mtime
 
+        let model = assistantModel(in: body) ?? (partial ? assistantModel(in: head) : nil)
+
         return ClaudeSession(
             id: id,
             title: title,
             cwd: cwd,
             lastActivity: lastActivity,
             fileURL: file,
-            startedAt: attrs.creationDate
+            startedAt: attrs.creationDate,
+            model: model
         )
+    }
+
+    /// The model of the last assistant answer in the text, skipping
+    /// non-model entries like `<synthetic>`.
+    private static func assistantModel(in text: String) -> String? {
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            guard line.contains("\"type\":\"assistant\""), line.contains("\"model\":\"") else { continue }
+            if let model = extractString(in: String(line), key: "model", fromEnd: true), !model.isEmpty,
+               model != "<synthetic>" { return model }
+        }
+        return nil
     }
 
     /// The last line the model actually wrote. Scanning backwards stops at the

@@ -33,6 +33,9 @@ struct ClaudeSession: Identifiable, Hashable {
     /// When the transcript was created — the session's start, which unlike
     /// `lastActivity` never moves, so the sidebar can keep a fixed order.
     var startedAt: Date? = nil
+    /// The model the assistant answered with last, e.g. `deepseek-flash` —
+    /// lets the sidebar tell a DeepSeek-backed Claude session from Claude.
+    var model: String? = nil
 
     /// The conversation as text, for searching it.
     var transcriptURL: URL? { fileURL }

@@ -2133,17 +2133,33 @@ private struct HidesTitle: ViewModifier {
 /// The agent a conversation is on, as a small monogram in front of its row.
 private struct AgentTag: View {
     let agent: ChatAgent
+    /// The model the session last answered with, when known.
+    var model: String? = nil
+
+    private var lowered: String { model?.lowercased() ?? "" }
+    private var isDeepSeek: Bool { agent == .claude && lowered.contains("deepseek") }
+
+    private var badge: String {
+        guard isDeepSeek else { return agent.badge }
+        return lowered.contains("pro") ? "DP" : "DF"
+    }
+
+    private var name: String {
+        guard isDeepSeek else { return agent.name }
+        return lowered.contains("pro") ? "DeepSeek Pro" : "DeepSeek Flash"
+    }
 
     var body: some View {
-        Text(agent.badge)
+        Text(badge)
             .font(.system(size: 8, weight: .bold))
             .foregroundStyle(color)
             .frame(width: 16, height: 12)
             .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
-            .help(agent.name)
+            .help(name)
     }
 
     private var color: Color {
+        if isDeepSeek { return .green }
         switch agent {
         case .claude: return .orange
         case .opencode: return .blue
@@ -2162,7 +2178,7 @@ private struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            AgentTag(agent: agent)
+            AgentTag(agent: agent, model: session.model)
             .frame(width: 16)
             .padding(.leading, 12)
             VStack(alignment: .leading, spacing: 2) {
