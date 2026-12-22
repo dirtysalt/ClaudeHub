@@ -351,7 +351,8 @@ final class SessionStore: ObservableObject {
             ?? lastTimestamp(in: body, partial: partial, answersOnly: false)
             ?? mtime
 
-        let model = assistantModel(in: body) ?? (partial ? assistantModel(in: head) : nil)
+        let model = assistantModel(in: body)
+            ?? lastAssistantModel(in: handle, size: size)
 
         return ClaudeSession(
             id: id,
@@ -362,6 +363,28 @@ final class SessionStore: ObservableObject {
             startedAt: attrs.creationDate,
             model: model
         )
+    }
+
+    /// Reads backwards from the end of the file until it finds the last
+    /// assistant answer's model. A transcript can trail the answer with
+    /// megabytes of bookkeeping lines, so the tail window alone often holds
+    /// none — and the head only has the oldest answers.
+    private static func lastAssistantModel(in handle: FileHandle, size: Int) -> String? {
+        let step: UInt64 = 128 * 1024
+        let limit: UInt64 = UInt64(min(size, 4 * 1024 * 1024))
+        var end = UInt64(size)
+        let floor = UInt64(size) - limit
+        var carry = ""
+        while end > floor {
+            let start = end > floor + step ? end - step : floor
+            try? handle.seek(toOffset: start)
+            guard let data = try? handle.read(upToCount: Int(end - start)), !data.isEmpty else { break }
+            let chunk = String(decoding: data, as: UTF8.self) + carry
+            if let model = assistantModel(in: chunk) { return model }
+            carry = String(chunk.prefix(4096))
+            end = start
+        }
+        return nil
     }
 
     /// The model of the last assistant answer in the text, skipping
