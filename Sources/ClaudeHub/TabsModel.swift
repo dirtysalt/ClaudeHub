@@ -527,13 +527,7 @@ final class TabsModel: ObservableObject {
 
     // MARK: - Order
 
-    /// Drop one tab on another to put it there, within its own project.
-    ///
-    /// The strip groups tabs by folder, so a tab let go among another project's
-    /// tabs would spring straight back to its own group the moment the strip
-    /// redrew — ordering is a thing you do inside a project, which is also the
-    /// only place it says anything. Such a drop is refused, and says so by
-    /// bouncing back rather than by quietly doing nothing.
+    /// Drop one tab on another to put it there, in any order.
     ///
     /// A tab dragged from the left lands after the one it is dropped on, one
     /// from the right lands before it: either way it ends up where you let go.
@@ -546,13 +540,27 @@ final class TabsModel: ObservableObject {
     func move(_ id: String, onto target: String) -> Bool {
         guard id != target,
               let pane = group(of: id), group(of: target) == pane,
-              let moved = tab(withID: id), let landing = tab(withID: target),
-              moved.cwd == landing.cwd,
               let placed = Self.placing(id, onto: target, in: groups[pane])
         else { return false }
 
         groups[pane] = placed
         restack(placed)
+        return true
+    }
+
+    /// Put `id` directly before or after `target`, for a drop between chips.
+    @discardableResult
+    func move(_ id: String, relativeTo target: String, after: Bool) -> Bool {
+        guard id != target,
+              let pane = group(of: id), group(of: target) == pane else { return false }
+        var order = groups[pane]
+        guard let from = order.firstIndex(of: id) else { return false }
+        order.remove(at: from)
+        guard let landing = order.firstIndex(of: target) else { return false }
+        order.insert(id, at: after ? landing + 1 : landing)
+        guard order != groups[pane] else { return false }
+        groups[pane] = order
+        restack(order)
         return true
     }
 

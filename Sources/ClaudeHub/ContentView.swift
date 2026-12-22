@@ -1388,6 +1388,19 @@ private struct TabStrip: View {
     @ObservedObject var accounts: AccountStore
     /// The chip the pointer is over while a tab is being dragged.
     @State private var landing: String?
+    /// Each chip's frame in the strip, for working out where a drop between
+    /// two chips belongs when the pointer is not squarely on one of them.
+    @State private var frames: [String: CGRect] = [:]
+
+    private func dropTarget(atX x: CGFloat, in list: [TerminalTab]) -> (id: String, after: Bool)? {
+        let positioned = list.compactMap { tab in frames[tab.id].map { (tab.id, $0) } }
+        guard let first = positioned.first else { return nil }
+        if x < first.1.midX { return (first.0, false) }
+        for (id, frame) in positioned where x < frame.maxX {
+            return (id, x > frame.midX)
+        }
+        return positioned.last.map { ($0.0, true) }
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -1438,10 +1451,31 @@ private struct TabStrip: View {
                             }
                         }
                         .animation(.easeOut(duration: 0.12), value: landing)
+                        .background(GeometryReader { proxy in
+                            Color.clear.preference(key: TabFramePreferenceKey.self,
+                                                   value: [tab.id: proxy.frame(in: .named("tabstrip"))])
+                        })
                     }
             }
             .padding(.vertical, 5)
         }
+        .coordinateSpace(name: "tabstrip")
+        .onPreferenceChange(TabFramePreferenceKey.self) { frames = $0 }
+        // The gaps between chips, and the empty stretch after the last one,
+        // are part of the strip too: dropping there inserts at the nearest
+        // edge instead of being refused.
+        .dropDestination(for: String.self) { ids, location in
+            guard let id = ids.first,
+                  let target = dropTarget(atX: location.x, in: tabs.orderedTabs(inPane: pane)) else { return false }
+            return tabs.move(id, relativeTo: target.id, after: target.after)
+        }
+    }
+}
+
+private struct TabFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
     }
 }
 
@@ -1768,6 +1802,12 @@ private struct TabChip: View {
         .contextMenu {
             if canSplit {
                 Button("Open Beside") { splitOff() }
+            }
+            if let sessionID = tab.sessionID {
+                Button("Copy Session ID") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(sessionID, forType: .string)
+                }
             }
             Text(fellBackFrom.map { "Wanted \($0) — running on the signed-in account" } ?? runsAs)
             if tab.isConversation, let launch = LaunchProfiles.resolve(tab.launchProfile) {
