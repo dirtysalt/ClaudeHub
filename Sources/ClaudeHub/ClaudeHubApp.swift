@@ -21,10 +21,24 @@ extension Notification.Name {
     static let toggleTerminalPanel = Notification.Name("ClaudeHub.toggleTerminalPanel")
     /// ⌘P: search the open tabs and jump to one.
     static let showQuickSwitcher = Notification.Name("ClaudeHub.showQuickSwitcher")
+    /// ⌃⌘M: open the voice input box and start/stop recording.
+    static let showVoiceInput = Notification.Name("ClaudeHub.showVoiceInput")
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// ⌃⌘M — caught before the terminal sees it, so it fires whatever the
+    /// input method does with Option+M.
+    private var voiceKeyMonitor: Any?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        voiceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
+            if flags == [.command, .control], event.keyCode == 46, !event.isARepeat {
+                NotificationCenter.default.post(name: .showVoiceInput, object: nil)
+                return nil
+            }
+            return event
+        }
         // Asked for once, and only used for "your session finished while you
         // were elsewhere" — declined is a perfectly good answer, the dot in the
         // sidebar and the count on the icon say the same thing.
@@ -195,6 +209,11 @@ struct ClaudeHubApp: App {
                 Divider()
             }
             CommandMenu("Claude") {
+                Button("Voice Input") {
+                    NotificationCenter.default.post(name: .showVoiceInput, object: nil)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .control])
+                Divider()
                 Button("Refresh Provider Quotas") { QuotaCommandStore.shared.refresh() }
                 Picker("Quota Refresh Interval", selection: $quotaRefreshInterval) {
                     ForEach(QuotaCommandStore.refreshIntervals, id: \.self) { minutes in

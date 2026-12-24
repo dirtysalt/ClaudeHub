@@ -20,6 +20,10 @@
 	<string>12</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ClaudeHub records your voice to transcribe it into the active terminal.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>ClaudeHub uses speech recognition to turn your voice into text for the active terminal.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>ClaudeHub opens sessions in iTerm2 or Terminal.app when you ask it to.</string>
 	<key>NSHighResolutionCapable</key>

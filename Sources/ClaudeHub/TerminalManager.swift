@@ -1026,6 +1026,25 @@ final class TerminalManager: NSObject, ObservableObject {
         return submit
     }
 
+    /// Types dictated text into the prompt the way keystrokes arrive, so it
+    /// sits in the input line ready to edit or send rather than becoming a
+    /// paste placeholder. Newlines go in as Meta+Enter, a line break in the
+    /// prompt. Optionally presses Return once the text has landed.
+    @discardableResult
+    func insertText(_ text: String, into tabID: String, submit: Bool = false) -> Bool {
+        guard !text.isEmpty, let view = terminals[tabID], !deadTabs.contains(tabID) else { return false }
+        PasteMemory.shared.note(.text(text), pastedInto: view, tab: tabID)
+        let inline = text.replacingOccurrences(of: "\n", with: "\u{1b}\r")
+        view.send(txt: inline)
+        view.window?.makeFirstResponder(view)
+        if submit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak view] in
+                view?.send(txt: "\r")
+            }
+        }
+        return true
+    }
+
     /// The prompt renders as `❯ …`, or as `│ > …` inside a box in older
     /// versions. Returns where it is and what is on it.
     private static func promptLine(_ screen: String) -> (index: Int, text: String, lines: [String])? {

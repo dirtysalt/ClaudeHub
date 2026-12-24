@@ -38,6 +38,7 @@ struct ContentView: View {
     /// clicked in the sidebar; the confirmation to stop it and resume it here.
     @State private var pendingTakeover: Takeover?
     @State private var takeoverError: String?
+    @StateObject private var voice = VoiceInputModel()
     /// The chat whose name is being edited in the title bar, if any.
     @State private var renamingSessionID: String?
     @State private var renameDraft = ""
@@ -264,6 +265,8 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .toggleTerminalPanel)) { _ in
             toggleTerminalPanel()
         }
+        .modifier(VoiceStateModifier(voice: voice, shortcut: { voiceShortcut() },
+                                     insert: { insertVoiceText($0) }))
         .onChange(of: tabs.currentFolder) { _, cwd in
             if terminalPanelVisible { selectTerminalPanel(for: cwd) }
         }
@@ -740,6 +743,21 @@ struct ContentView: View {
                                  generation: terminalManager.generation,
                                  isFocused: isFocused)
                     .background(terminalBackground)
+                    .overlay(alignment: .bottomLeading) {
+                        if isFocused {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if voice.phase != .idle, !voice.partial.isEmpty {
+                                    VoiceTranscriptPreview(text: voice.partial,
+                                                           transcribing: voice.phase == .transcribing)
+                                }
+                                VoiceMarker(model: voice,
+                                            activate: { voiceMarkerTapped() },
+                                            stop: { voice.stopAndTranscribe() })
+                            }
+                            .padding(.leading, 12)
+                            .padding(.bottom, 12)
+                        }
+                    }
             }
         }
     }
@@ -907,6 +925,28 @@ struct ContentView: View {
         DispatchQueue.main.async { terminal.window?.makeFirstResponder(terminal) }
     }
 
+    /// The floating mark on the focused terminal: start listening.
+    private func voiceMarkerTapped() {
+        if voice.phase == .idle { voice.startRecording() }
+    }
+
+    /// A finished transcription goes straight into the active terminal prompt,
+    /// where it can be edited or sent like typed text.
+    private func insertVoiceText(_ text: String) {
+        guard let id = tabs.activeTabID else { return }
+        terminalManager.insertText(text, into: id, submit: false)
+    }
+
+    /// ⌃⌘M and the toolbar mic: start recording; while recording, stop and
+    /// transcribe.
+    private func voiceShortcut() {
+        switch voice.phase {
+        case .recording: voice.stopAndTranscribe()
+        case .idle: voice.startRecording()
+        case .transcribing: break
+        }
+    }
+
     private func toggleTerminalPanel() {
         if terminalPanelVisible {
             terminalPanelVisible = false
@@ -993,6 +1033,14 @@ struct ContentView: View {
             }
             .disabled(tabs.tabs.count <= 1)
             .help("Show two or three tabs side by side (⌘\\) — or drag a tab to the right edge")
+
+            Button {
+                voiceShortcut()
+            } label: {
+                Image(systemName: voice.phase == .recording ? "mic.fill" : "mic")
+                    .foregroundStyle(voice.phase == .recording ? Color.red : Color.primary)
+            }
+            .help("Voice input (⌃⌘M)")
 
             Menu {
                 Section(TabsModel.folderName(tabs.currentFolder)) {
@@ -2535,4 +2583,36 @@ private struct Takeover {
     var profile: String? = nil
     var signedIn: Bool = false
     var launch: String? = nil
+}
+
+
+/// Voice input plumbing shared by the menu shortcut, the toolbar mic and the
+/// floating mark — kept out of ContentView.body so the type-checker keeps up.
+private struct VoiceStateModifier: ViewModifier {
+    @ObservedObject var voice: VoiceInputModel
+    let shortcut: () -> Void
+    let insert: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .showVoiceInput)) { _ in
+                shortcut()
+            }
+            .onChange(of: voice.completedTranscriptions) { _, count in
+                guard count > 0 else { return }
+                let text = voice.draft
+                voice.draft = ""
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    insert(text)
+                }
+            }
+            .alert("Voice input failed", isPresented: Binding(
+                get: { voice.error != nil },
+                set: { if !$0 { voice.error = nil } }
+            )) {
+                Button("OK", role: .cancel) { voice.error = nil }
+            } message: {
+                Text(voice.error ?? "")
+            }
+    }
 }
