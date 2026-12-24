@@ -8,6 +8,9 @@ struct QuickSwitcherView: View {
     @ObservedObject private var agentLinks = AgentLinks.shared
     /// The sidebar's sessions (hidden ones left out).
     let sessions: [ClaudeSession]
+    /// Opens one of them — through the sidebar's own path, so a session
+    /// still running in tmux is stopped before ClaudeHub resumes it.
+    var onOpenSession: ((ClaudeSession) -> Void)? = nil
     let dismiss: () -> Void
 
     private enum Item: Identifiable {
@@ -155,7 +158,8 @@ struct QuickSwitcherView: View {
         guard list.indices.contains(selection) else { return }
         switch list[selection] {
         case .tab(let tab): tabs.show(tab.id)
-        case .session(let session): tabs.openSession(session)
+        case .session(let session):
+            if let onOpenSession { onOpenSession(session) } else { tabs.openSession(session) }
         }
         dismiss()
     }

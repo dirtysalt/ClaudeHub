@@ -34,6 +34,10 @@ struct ContentView: View {
     @State private var deletionScope = ""
     @State private var deleteError: String?
     @State private var iTermError: String?
+    /// A session still running in another terminal (tmux, iTerm2) that was
+    /// clicked in the sidebar; the confirmation to stop it and resume it here.
+    @State private var pendingTakeover: Takeover?
+    @State private var takeoverError: String?
     /// The chat whose name is being edited in the title bar, if any.
     @State private var renamingSessionID: String?
     @State private var renameDraft = ""
@@ -310,6 +314,28 @@ struct ContentView: View {
         } message: {
             Text(agentSwitchError ?? "")
         }
+        .alert("Session is running elsewhere", isPresented: Binding(
+            get: { pendingTakeover != nil },
+            set: { if !$0 { pendingTakeover = nil } }
+        )) {
+            Button("Stop and Resume Here") { confirmTakeover() }
+            Button("Cancel", role: .cancel) {
+                pendingTakeover = nil
+                selectedSessionIDs = tabs.activeTab?.sessionID.map { [$0] } ?? []
+            }
+        } message: {
+            if let request = pendingTakeover {
+                Text("“\(request.session.title)” is running in another terminal (pid \(request.occupant.pid)). Stop it and resume it here?")
+            }
+        }
+        .alert("Could not stop that session", isPresented: Binding(
+            get: { takeoverError != nil },
+            set: { if !$0 { takeoverError = nil } }
+        )) {
+            Button("OK", role: .cancel) { takeoverError = nil }
+        } message: {
+            Text(takeoverError ?? "")
+        }
     }
 
     private var window: some View {
@@ -352,7 +378,7 @@ struct ContentView: View {
             // Gathering several chats is picking what to act on, not asking to
             // open each one on the way.
             guard ids.count == 1, let id = ids.first, let session = session(withID: id) else { return }
-            tabs.openSession(session)
+            openInHub(session)
         }
         .onChange(of: tabs.activeTabID) { previous, _ in
             // Keep the sidebar in sync with the active tab (nil for fresh-session
@@ -586,7 +612,8 @@ struct ContentView: View {
             QuickSwitcherView(
                 tabs: tabs,
                 sessions: store.projects.flatMap(\.sessions)
-                    .filter { !store.isHidden($0) }
+                    .filter { !store.isHidden($0) },
+                onOpenSession: { openInHub($0) }
             ) { showQuickSwitcher = false }
         }
     }
@@ -820,6 +847,52 @@ struct ContentView: View {
     }
 
     /// Back to typing in the chat, the way it was before the pencil.
+    /// Opens a session in a ClaudeHub tab. If it is still running in another
+    /// terminal (lark-bridge in tmux, say), asks first — two claude processes
+    /// must not write the same transcript — and stops it before resuming.
+    private func openInHub(_ session: ClaudeSession) {
+        if tabs.tab(forSessionID: session.id) != nil {
+            tabs.openSession(session)
+            return
+        }
+        // Looking for a running claude / tmux window runs subprocesses; keep
+        // them off the main thread, where this is called from a view update.
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Running in a tmux window (lark-bridge): end it first — two
+            // claudes must not write the same transcript — then ClaudeHub
+            // starts and owns the conversation like any other tab.
+            if let target = TmuxSessions.target(forSessionID: session.id) {
+                TmuxSessions.kill(target)
+                for _ in 0..<20 where LiveClaudeSession.occupant(of: session.id) != nil {
+                    usleep(100_000)
+                }
+                DispatchQueue.main.async { tabs.openSession(session) }
+                return
+            }
+            let occupant = LiveClaudeSession.occupant(of: session.id)
+            DispatchQueue.main.async {
+                if let occupant {
+                    pendingTakeover = Takeover(session: session, occupant: occupant)
+                } else {
+                    tabs.openSession(session)
+                }
+            }
+        }
+    }
+
+    private func confirmTakeover() {
+        guard let request = pendingTakeover else { return }
+        pendingTakeover = nil
+        LiveClaudeSession.stop(request.occupant) { stopped in
+            if stopped {
+                tabs.openSession(request.session)
+            } else {
+                takeoverError = "Claude is still running as pid \(request.occupant.pid). Stop it in its terminal, then try again."
+                selectedSessionIDs = tabs.activeTab?.sessionID.map { [$0] } ?? []
+            }
+        }
+    }
+
     private func focusActiveTerminal() {
         guard let tab = tabs.activeTab else { return }
         let terminal = terminalManager.terminal(for: tab)
@@ -2445,4 +2518,10 @@ private extension Array where Element == ClaudeProject {
         }
         return result
     }
+}
+
+/// A sidebar click that found the session running outside ClaudeHub.
+private struct Takeover {
+    let session: ClaudeSession
+    let occupant: LiveClaudeSession.Occupant
 }
