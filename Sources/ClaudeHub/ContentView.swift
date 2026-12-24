@@ -325,7 +325,8 @@ struct ContentView: View {
             }
         } message: {
             if let request = pendingTakeover {
-                Text("“\(request.session.title)” is running in another terminal (pid \(request.occupant.pid)). Stop it and resume it here?")
+                let pids = request.occupants.map { String($0.pid) }.joined(separator: ", ")
+                Text("“\(request.session.title)” is running in another terminal (pid \(pids)). Stop it and resume it here?")
             }
         }
         .alert("Could not stop that session", isPresented: Binding(
@@ -850,11 +851,14 @@ struct ContentView: View {
     /// Opens a session in a ClaudeHub tab. If it is still running in another
     /// terminal (lark-bridge in tmux, say), asks first — two claude processes
     /// must not write the same transcript — and stops it before resuming.
-    private func openInHub(_ session: ClaudeSession) {
-        if tabs.tab(forSessionID: session.id) != nil {
+    private func openInHub(_ session: ClaudeSession, profile: String? = nil,
+                           signedIn: Bool = false, launch: String? = nil) {
+        if profile == nil, !signedIn, launch == nil,
+           tabs.tab(forSessionID: session.id) != nil {
             tabs.openSession(session)
             return
         }
+        let ownShells = terminalManager.liveShellPIDs()
         // Looking for a running claude / tmux window runs subprocesses; keep
         // them off the main thread, where this is called from a view update.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -863,18 +867,20 @@ struct ContentView: View {
             // starts and owns the conversation like any other tab.
             if let target = TmuxSessions.target(forSessionID: session.id) {
                 TmuxSessions.kill(target)
-                for _ in 0..<20 where LiveClaudeSession.occupant(of: session.id) != nil {
-                    usleep(100_000)
-                }
-                DispatchQueue.main.async { tabs.openSession(session) }
-                return
             }
-            let occupant = LiveClaudeSession.occupant(of: session.id)
+            var occupants: [LiveClaudeSession.Occupant] = []
+            for _ in 0..<30 {
+                occupants = LiveClaudeSession.occupants(of: session.id)
+                    .filter { !LiveClaudeSession.isDescendant($0.pid, of: ownShells) }
+                if occupants.isEmpty { break }
+                usleep(100_000)
+            }
             DispatchQueue.main.async {
-                if let occupant {
-                    pendingTakeover = Takeover(session: session, occupant: occupant)
+                if occupants.isEmpty {
+                    tabs.openSession(session, profile: profile, signedIn: signedIn, launch: launch)
                 } else {
-                    tabs.openSession(session)
+                    pendingTakeover = Takeover(session: session, occupants: occupants,
+                                               profile: profile, signedIn: signedIn, launch: launch)
                 }
             }
         }
@@ -883,11 +889,13 @@ struct ContentView: View {
     private func confirmTakeover() {
         guard let request = pendingTakeover else { return }
         pendingTakeover = nil
-        LiveClaudeSession.stop(request.occupant) { stopped in
+        LiveClaudeSession.stop(request.occupants) { stopped in
             if stopped {
-                tabs.openSession(request.session)
+                tabs.openSession(request.session, profile: request.profile,
+                                 signedIn: request.signedIn, launch: request.launch)
             } else {
-                takeoverError = "Claude is still running as pid \(request.occupant.pid). Stop it in its terminal, then try again."
+                let pids = request.occupants.map { String($0.pid) }.joined(separator: ", ")
+                takeoverError = "Claude is still running as pid \(pids). Stop it in its terminal, then try again."
                 selectedSessionIDs = tabs.activeTab?.sessionID.map { [$0] } ?? []
             }
         }
@@ -1184,13 +1192,13 @@ struct ContentView: View {
             Menu("Resume as") {
                 ForEach(accounts.tokenProfiles, id: \.self) { profile in
                     Button(accounts.describe(profile: profile)) {
-                        tabs.openSession(session, profile: profile)
+                        openInHub(session, profile: profile)
                     }
                 }
                 // Without this there is no way back to the CLI's own login
                 // once a saved account is the active one.
                 Button(accounts.current.map { "\($0.email) (signed in)" } ?? "Signed-in account") {
-                    tabs.openSession(session, signedIn: true)
+                    openInHub(session, signedIn: true)
                 }
             }
             Divider()
@@ -1199,7 +1207,7 @@ struct ContentView: View {
            !launchChoices.isEmpty {
             Menu("Resume With") {
                 ForEach(launchChoices) { profile in
-                    Button(launchLabel(profile)) { tabs.openSession(session, launch: profile.name) }
+                    Button(launchLabel(profile)) { openInHub(session, launch: profile.name) }
                 }
             }
             Divider()
@@ -2523,5 +2531,8 @@ private extension Array where Element == ClaudeProject {
 /// A sidebar click that found the session running outside ClaudeHub.
 private struct Takeover {
     let session: ClaudeSession
-    let occupant: LiveClaudeSession.Occupant
+    let occupants: [LiveClaudeSession.Occupant]
+    var profile: String? = nil
+    var signedIn: Bool = false
+    var launch: String? = nil
 }

@@ -508,6 +508,16 @@ final class TerminalManager: NSObject, ObservableObject {
     /// than a prediction.
     func hasLaunched(_ tabID: String) -> Bool { terminals[tabID] != nil }
 
+    /// The shells of the tabs this app is running. A claude that descends
+    /// from one of them is ours, not another terminal's.
+    func liveShellPIDs() -> Set<Int32> {
+        Set(terminals.compactMap { id, view in
+            guard !deadTabs.contains(id) else { return nil }
+            let pid = view.process.shellPid
+            return pid > 0 ? pid : nil
+        })
+    }
+
     /// The saved account this tab was meant to run as but could not.
     func fallbackAccount(of tabID: String) -> String? { fellBack[tabID] }
 

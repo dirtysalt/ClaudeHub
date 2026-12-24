@@ -26,8 +26,13 @@ enum ChildReaper {
         // and its pid may by now belong to another child of ours.
         let pid = view.process.shellPid
         let live = view.process.running
+        // A shell that ran a launch profile (`zsh -c '...; run-claude-...'`)
+        // leaves claude in the same process group; SIGTERM to the shell alone
+        // would leave claude running with no terminal.
+        let groupLeader = live && pid > 0 && getpgid(pid) == pid
         view.terminate()
         guard live, pid > 0 else { return }
+        if groupLeader { kill(-pid, SIGTERM) }
         collect(pid)
     }
 
@@ -49,6 +54,7 @@ enum ChildReaper {
             if waitpid(pid, &status, WNOHANG) != 0 {
                 pending[pid] = nil
             } else if now.timeIntervalSince(since) > grace {
+                if getpgid(pid) == pid { kill(-pid, SIGKILL) }
                 kill(pid, SIGKILL)
             }
         }
