@@ -33,6 +33,14 @@ plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP/Contents/Info.plis
 plutil -replace CFBundleName -string "$NAME" "$APP/Contents/Info.plist"
 plutil -replace CFBundleDisplayName -string "$NAME" "$APP/Contents/Info.plist"
 
+# A stable local signing identity keeps macOS TCC grants (microphone,
+# notifications, …) across rebuilds; ad-hoc signatures get a new cdhash every
+# build, so macOS asks again each time. Falls back to ad-hoc when absent.
+SIGN_IDENTITY="ClaudeHub Local Signing"
+if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
+    SIGN_IDENTITY="-"
+fi
+
 # Bundled zoetrope (MIT, https://github.com/furkankly/zoetrope) — the session
 # flow graph. Vendor/zoetrope holds the universal binary assembled from the
 # official v0.1.0 release archives (checksums in PROVENANCE).
@@ -41,14 +49,14 @@ if [[ -f Vendor/zoetrope/zoe ]]; then
     cp Vendor/zoetrope/zoe "$APP/Contents/Resources/bin/"
     cp Vendor/zoetrope/LICENSE "$APP/Contents/Resources/zoetrope-LICENSE"
     cp Vendor/zoetrope/PROVENANCE "$APP/Contents/Resources/zoetrope-PROVENANCE"
-    codesign --force -s - "$APP/Contents/Resources/bin/zoe"
+    codesign --force -s "$SIGN_IDENTITY" "$APP/Contents/Resources/bin/zoe"
 fi
 # License texts travel with the app: ours, and the ones the bundled
 # software requires.
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp NOTICE "$APP/Contents/Resources/NOTICE"
 cp .build/checkouts/SwiftTerm/LICENSE "$APP/Contents/Resources/SwiftTerm-LICENSE" 2>/dev/null || true
-codesign --force -s - "$APP"
+codesign --force -s "$SIGN_IDENTITY" "$APP"
 echo "Built $APP"
 
 if [[ "$1" == "--install" || "$1" == "--beta" ]]; then

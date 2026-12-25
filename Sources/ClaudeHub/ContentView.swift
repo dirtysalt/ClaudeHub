@@ -361,6 +361,7 @@ struct ContentView: View {
             accounts.startLimitPolling()
             QuotaCommandStore.shared.startPolling()
             git.startPolling()
+            voice.warmUp()
             syncVisibleTabs()
             updates.check()
         }
@@ -746,9 +747,8 @@ struct ContentView: View {
                     .overlay(alignment: .bottomLeading) {
                         if isFocused {
                             VStack(alignment: .leading, spacing: 6) {
-                                if voice.phase != .idle, !voice.partial.isEmpty {
-                                    VoiceTranscriptPreview(text: voice.partial,
-                                                           transcribing: voice.phase == .transcribing)
+                                if voice.phase != .idle {
+                                    VoiceTranscriptPreview(model: voice)
                                 }
                                 VoiceMarker(model: voice,
                                             activate: { voiceMarkerTapped() },
