@@ -1026,6 +1026,18 @@ final class TerminalManager: NSObject, ObservableObject {
         return submit
     }
 
+    /// Replaces previously inserted dictation text in the prompt: one
+    /// backspace per character, then the new text, in a single write so the
+    /// order is kept. Only single-line text can be replaced this way.
+    @discardableResult
+    func replaceInsertedText(_ old: String, with new: String, in tabID: String) -> Bool {
+        guard let view = terminals[tabID], !deadTabs.contains(tabID),
+              !old.isEmpty, !old.contains("\n"), !new.contains("\n") else { return false }
+        view.send(txt: String(repeating: "\u{7f}", count: old.count) + new)
+        view.window?.makeFirstResponder(view)
+        return true
+    }
+
     /// Types dictated text into the prompt the way keystrokes arrive, so it
     /// sits in the input line ready to edit or send rather than becoming a
     /// paste placeholder. Newlines go in as Meta+Enter, a line break in the

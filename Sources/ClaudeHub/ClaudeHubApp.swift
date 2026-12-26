@@ -1,3 +1,5 @@
+import ApplicationServices
+import Carbon.HIToolbox
 import SwiftUI
 import UserNotifications
 
@@ -26,18 +28,26 @@ extension Notification.Name {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    /// ⌃⌘M — caught before the terminal sees it, so it fires whatever the
-    /// input method does with Option+M.
-    private var voiceKeyMonitor: Any?
+    /// ⌃⌘M lives here as a Carbon hot key so it works from any app, not only
+    /// while ClaudeHub is frontmost.
+    private var voiceHotKey: EventHotKeyRef?
+    private var voiceHotKeyHandler: EventHandlerRef?
+    private var fnMonitor: FnDoubleTapMonitor?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        voiceKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
-            if flags == [.command, .control], event.keyCode == 46, !event.isARepeat {
-                NotificationCenter.default.post(name: .showVoiceInput, object: nil)
-                return nil
+        registerVoiceHotKey()
+        let monitor = FnDoubleTapMonitor {
+            DispatchQueue.main.async {
+                Task { @MainActor in VoiceCoordinator.shared.toggle() }
             }
-            return event
+        }
+        monitor.start()
+        fnMonitor = monitor
+        if !AXIsProcessTrusted(),
+           !UserDefaults.standard.bool(forKey: "voiceAccessibilityPrompted") {
+            UserDefaults.standard.set(true, forKey: "voiceAccessibilityPrompted")
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
         }
         // Asked for once, and only used for "your session finished while you
         // were elsewhere" — declined is a perfectly good answer, the dot in the
@@ -45,6 +55,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .badge]) { _, _ in }
+    }
+
+    private func registerVoiceHotKey() {
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                              EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard id.signature == 0x43485656 else { return noErr }
+            DispatchQueue.main.async {
+                Task { @MainActor in VoiceCoordinator.shared.toggle() }
+            }
+            return noErr
+        }, 1, &eventType, nil, &voiceHotKeyHandler)
+
+        let hotKeyID = EventHotKeyID(signature: 0x43485656, id: 1)
+        RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | controlKey),
+                            hotKeyID, GetApplicationEventTarget(), 0, &voiceHotKey)
     }
 
     /// Clicking the banner opens the session it came from.
@@ -96,6 +126,9 @@ struct ClaudeHubApp: App {
     @AppStorage(DarkTerminalScheme.key) private var darkScheme = DarkTerminalScheme.vsCode.rawValue
     @AppStorage(LightTerminalScheme.key) private var lightScheme = LightTerminalScheme.white.rawValue
     @AppStorage(QuotaCommandStore.refreshIntervalKey) private var quotaRefreshInterval = 5
+    @AppStorage(VoiceDictationSettings.liveProviderKey) private var voiceLiveProvider = VoiceLiveProvider.local.rawValue
+    @AppStorage(VoiceDictationSettings.finalTranscribeKey) private var voiceFinalTranscribe = true
+    @AppStorage(VoiceDictationSettings.finalProviderKey) private var voiceFinalProvider = VoiceFinalTranscribeProvider.openAI.rawValue
 
     init() {
         AppAppearance.apply(UserDefaults.standard.string(forKey: AppAppearance.key)
@@ -213,6 +246,22 @@ struct ClaudeHubApp: App {
                     NotificationCenter.default.post(name: .showVoiceInput, object: nil)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .control])
+                Picker("Live text", selection: $voiceLiveProvider) {
+                    ForEach(VoiceLiveProvider.allCases) { provider in
+                        Text(provider.title).tag(provider.rawValue)
+                    }
+                }
+                Toggle("Final transcribe pass", isOn: $voiceFinalTranscribe)
+                Picker("Final transcribe model", selection: $voiceFinalProvider) {
+                    ForEach(VoiceFinalTranscribeProvider.allCases) { provider in
+                        Text(provider.title).tag(provider.rawValue)
+                    }
+                }
+                .disabled(!voiceFinalTranscribe)
+                Button("Toggle Terminal") {
+                    NotificationCenter.default.post(name: .toggleTerminalPanel, object: nil)
+                }
+                .keyboardShortcut("`", modifiers: .control)
                 Divider()
                 Button("Refresh Provider Quotas") { QuotaCommandStore.shared.refresh() }
                 Picker("Quota Refresh Interval", selection: $quotaRefreshInterval) {
@@ -247,12 +296,6 @@ struct ClaudeHubApp: App {
                 .keyboardShortcut("l", modifiers: [.command, .shift])
 
                 AccountItems(accounts: accounts, tabs: tabs, usage: usage)
-            }
-            CommandMenu("Terminal") {
-                Button("Toggle Terminal") {
-                    NotificationCenter.default.post(name: .toggleTerminalPanel, object: nil)
-                }
-                .keyboardShortcut("`", modifiers: .control)
             }
             CommandMenu("Tabs") {
                 Button("Quick Switch…") {

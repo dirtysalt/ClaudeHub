@@ -38,7 +38,7 @@ struct ContentView: View {
     /// clicked in the sidebar; the confirmation to stop it and resume it here.
     @State private var pendingTakeover: Takeover?
     @State private var takeoverError: String?
-    @StateObject private var voice = VoiceInputModel()
+    @ObservedObject private var voice = VoiceCoordinator.shared.model
     /// The chat whose name is being edited in the title bar, if any.
     @State private var renamingSessionID: String?
     @State private var renameDraft = ""
@@ -265,8 +265,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .toggleTerminalPanel)) { _ in
             toggleTerminalPanel()
         }
-        .modifier(VoiceStateModifier(voice: voice, shortcut: { voiceShortcut() },
-                                     insert: { insertVoiceText($0) }))
+        .modifier(VoiceStateModifier(voice: voice, shortcut: { voiceShortcut() }))
         .onChange(of: tabs.currentFolder) { _, cwd in
             if terminalPanelVisible { selectTerminalPanel(for: cwd) }
         }
@@ -362,6 +361,22 @@ struct ContentView: View {
             QuotaCommandStore.shared.startPolling()
             git.startPolling()
             voice.warmUp()
+            let tabsModel = tabs
+            let manager = terminalManager
+            VoiceCoordinator.shared.localInsert = { text in
+                guard let id = tabsModel.activeTabID else { return }
+                manager.insertText(text, into: id, submit: false)
+            }
+            VoiceCoordinator.shared.localReplace = { old, new in
+                guard let id = tabsModel.activeTabID,
+                      manager.replaceInsertedText(old, with: new, in: id) else {
+                    // Multi-line text or a closed tab: leave the final result
+                    // on the clipboard rather than losing it.
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(new, forType: .string)
+                    return
+                }
+            }
             syncVisibleTabs()
             updates.check()
         }
@@ -747,7 +762,7 @@ struct ContentView: View {
                     .overlay(alignment: .bottomLeading) {
                         if isFocused {
                             VStack(alignment: .leading, spacing: 6) {
-                                if voice.phase != .idle {
+                                if voice.phase != .idle, !voice.deliversExternally {
                                     VoiceTranscriptPreview(model: voice)
                                 }
                                 VoiceMarker(model: voice,
@@ -927,24 +942,13 @@ struct ContentView: View {
 
     /// The floating mark on the focused terminal: start listening.
     private func voiceMarkerTapped() {
-        if voice.phase == .idle { voice.startRecording() }
+        if voice.phase == .idle { VoiceCoordinator.shared.toggle() }
     }
 
-    /// A finished transcription goes straight into the active terminal prompt,
-    /// where it can be edited or sent like typed text.
-    private func insertVoiceText(_ text: String) {
-        guard let id = tabs.activeTabID else { return }
-        terminalManager.insertText(text, into: id, submit: false)
-    }
-
-    /// ⌃⌘M and the toolbar mic: start recording; while recording, stop and
-    /// transcribe.
+    /// ⌃⌘M, the toolbar mic and the menu item: start/stop through the
+    /// coordinator so the same hotkey works from other apps too.
     private func voiceShortcut() {
-        switch voice.phase {
-        case .recording: voice.stopAndTranscribe()
-        case .idle: voice.startRecording()
-        case .transcribing: break
-        }
+        VoiceCoordinator.shared.toggle()
     }
 
     private func toggleTerminalPanel() {
@@ -2591,28 +2595,19 @@ private struct Takeover {
 private struct VoiceStateModifier: ViewModifier {
     @ObservedObject var voice: VoiceInputModel
     let shortcut: () -> Void
-    let insert: (String) -> Void
 
     func body(content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .showVoiceInput)) { _ in
                 shortcut()
             }
-            .onChange(of: voice.completedTranscriptions) { _, count in
-                guard count > 0 else { return }
-                let text = voice.draft
-                voice.draft = ""
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    insert(text)
-                }
-            }
-            .alert("Voice input failed", isPresented: Binding(
-                get: { voice.error != nil },
-                set: { if !$0 { voice.error = nil } }
+            .alert(voice.error != nil ? "Voice input failed" : "Voice input", isPresented: Binding(
+                get: { voice.error != nil || voice.notice != nil },
+                set: { if !$0 { voice.error = nil; voice.notice = nil } }
             )) {
-                Button("OK", role: .cancel) { voice.error = nil }
+                Button("OK", role: .cancel) { voice.error = nil; voice.notice = nil }
             } message: {
-                Text(voice.error ?? "")
+                Text(voice.error ?? voice.notice ?? "")
             }
     }
 }

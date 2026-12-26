@@ -381,11 +381,23 @@ struct QuotaSidebarView: View {
                 .foregroundStyle(result?.error == nil ? Color.primary.opacity(0.82) : Color.orange)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(result?.details ?? "\(provider.commandName) quota")
             Spacer(minLength: 0)
+            if result?.error != nil {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.red.opacity(0.9))
+                    .help("\(provider.commandName) quota failed: \(result?.error ?? "")")
+            }
         }
         .contentShape(Rectangle())
-        .help(result?.details ?? "\(provider.commandName) quota")
+        .help(helpText(provider, result))
+    }
+
+    private func helpText(_ provider: QuotaProvider, _ result: QuotaCommandResult?) -> String {
+        if let error = result?.error {
+            return "\(provider.commandName) quota failed: \(error)"
+        }
+        return result?.details ?? "\(provider.commandName) quota"
     }
 
     private func providerColor(_ provider: QuotaProvider) -> Color {

@@ -1,18 +1,402 @@
 import AVFoundation
 import AppKit
 import Foundation
+import Speech
 import SwiftUI
 
+/// Writes 24 kHz mono 16-bit PCM to a temporary WAV file while recording, so
+/// even long dictation stays out of memory and can be sent as one file.
+final class AudioFileWriter {
+    private let queue = DispatchQueue(label: "be.optimize.claudehub.voice.file")
+    private var handle: FileHandle?
+    private var url: URL?
+    private var bytes = 0
+
+    init?() {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("claudehub-voice-\(UUID().uuidString).wav")
+        guard FileManager.default.createFile(atPath: fileURL.path, contents: nil),
+              let fileHandle = try? FileHandle(forWritingTo: fileURL) else { return nil }
+        try? fileHandle.write(contentsOf: Self.wavHeader(dataBytes: 0))
+        self.url = fileURL
+        self.handle = fileHandle
+    }
+
+    func append(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.handle else { return }
+            try? handle.write(contentsOf: data)
+            self.bytes += data.count
+        }
+    }
+
+    /// Closes the file and patches the WAV header with its final size.
+    func finish() -> URL? {
+        queue.sync {
+            guard let handle = self.handle, let url = self.url else { return nil }
+            self.handle = nil
+            self.url = nil
+            try? handle.seek(toOffset: 0)
+            try? handle.write(contentsOf: Self.wavHeader(dataBytes: self.bytes))
+            try? handle.close()
+            return url
+        }
+    }
+
+    func cancel() {
+        queue.sync {
+            try? self.handle?.close()
+            self.handle = nil
+            if let url = self.url { try? FileManager.default.removeItem(at: url) }
+            self.url = nil
+        }
+    }
+
+    static func wavHeader(dataBytes: Int) -> Data {
+        var header = Data(capacity: 44)
+        func append(_ string: String) { header.append(contentsOf: Array(string.utf8)) }
+        func uint32(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) }
+        }
+        func uint16(_ value: UInt16) {
+            withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) }
+        }
+        let dataSize = UInt32(min(dataBytes, Int(UInt32.max) - 36))
+        append("RIFF")
+        uint32(36 + dataSize)
+        append("WAVE")
+        append("fmt ")
+        uint32(16)          // PCM fmt chunk size
+        uint16(1)           // PCM
+        uint16(1)           // mono
+        uint32(24000)       // sample rate
+        uint32(24000 * 2)   // byte rate
+        uint16(2)           // block align
+        uint16(16)          // bits per sample
+        append("data")
+        uint32(dataSize)
+        return header
+    }
+}
+
+private struct TranscriptionError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+/// Apple's on-device speech recognizer, used only for the live preview while
+/// recording; the final text still comes from OpenAI's `gpt-transcribe`.
+///
+/// The recognizer flushes its partial result at a pause and starts the next
+/// utterance from scratch, which used to wipe the earlier preview text. It
+/// keeps finished utterances in `committed` and only replaces the current
+/// utterance (`segment`), restarting the task after a flush so later speech
+/// still previews.
+final class LocalSpeechPreview {
+    private let recognizer: SFSpeechRecognizer
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var stopped = false
+
+    // Touched on the main queue only.
+    private var committed = ""
+    private var segment = ""
+    private var restarts = 0
+
+    var onPartial: ((String) -> Void)?
+
+    init?() {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+                ?? SFSpeechRecognizer() else { return nil }
+        self.recognizer = recognizer
+    }
+
+    func start() {
+        DispatchQueue.main.async { [weak self] in self?.startTask() }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return }
+        request?.append(buffer)
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let request = self.request
+        let task = self.task
+        self.request = nil
+        self.task = nil
+        lock.unlock()
+        request?.endAudio()
+        task?.cancel()
+    }
+
+    private func startTask() {
+        lock.lock()
+        let alreadyStopped = stopped
+        lock.unlock()
+        guard !alreadyStopped else { return }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        if #available(macOS 13.0, *) {
+            request.addsPunctuation = true
+        }
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        self.request = request
+        lock.unlock()
+
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                self?.handle(result: result, error: error)
+            }
+        }
+        lock.lock()
+        if stopped {
+            task.cancel()
+        } else {
+            self.task = task
+        }
+        lock.unlock()
+    }
+
+    private func handle(result: SFSpeechRecognitionResult?, error: Error?) {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        guard !isStopped else { return }
+
+        let text = result?.bestTranscription.formattedString ?? ""
+        if let result, result.isFinal {
+            if !text.isEmpty {
+                committed = merge(committed, text)
+            } else if !segment.isEmpty {
+                committed = merge(committed, segment)
+            }
+            segment = ""
+            emit()
+            restart()
+            return
+        }
+        if error != nil {
+            if !segment.isEmpty {
+                committed = merge(committed, segment)
+                segment = ""
+                emit()
+            }
+            restart()
+            return
+        }
+        guard !text.isEmpty else { return }
+        restarts = 0
+        if segment.isEmpty {
+            segment = text
+        } else {
+            let oldNorm = normalizedScalars(segment)
+            let newNorm = normalizedScalars(text)
+            let common = commonPrefixCount(oldNorm, newNorm)
+            let shorter = min(oldNorm.count, newNorm.count)
+            let sameUtterance = shorter > 0 && common >= max(1, Int(Double(shorter) * 0.6))
+            if sameUtterance {
+                // A shorter prefix is a partial revision; keep the longer text.
+                if newNorm.count >= oldNorm.count || !oldNorm.starts(with: newNorm) {
+                    segment = text
+                }
+            } else {
+                committed = merge(committed, segment)
+                segment = text
+            }
+        }
+        emit()
+    }
+
+    private func restart() {
+        // Avoid a tight retry loop if the recognizer is unavailable.
+        guard restarts < 30 else { return }
+        restarts += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.startTask()
+        }
+    }
+
+    private func emit() {
+        let text = merge(committed, segment)
+        if !text.isEmpty { onPartial?(text) }
+    }
+
+    /// Normalizes text for overlap checks: letters and digits only, lowercased,
+    /// so punctuation or spacing differences between passes do not hide a
+    /// repeated phrase.
+    private func normalizedScalars(_ string: String) -> [Unicode.Scalar] {
+        string.lowercased().unicodeScalars.filter {
+            $0.properties.isAlphabetic || $0.properties.numericType != nil
+        }
+    }
+
+    private func commonPrefixCount(_ a: [Unicode.Scalar], _ b: [Unicode.Scalar]) -> Int {
+        let shorter = min(a.count, b.count)
+        var count = 0
+        while count < shorter, a[count] == b[count] { count += 1 }
+        return count
+    }
+
+    /// Joins two segments, dropping a repeated phrase where the end of the
+    /// first overlaps the start of the second (a pause split mid-sentence can
+    /// make the recognizer repeat the last few words). Works on letters and
+    /// digits so punctuation differences do not defeat the match.
+    private func merge(_ first: String, _ second: String) -> String {
+        guard !first.isEmpty else { return second }
+        guard !second.isEmpty else { return first }
+        let a = normalizedScalars(first)
+        let b = normalizedScalars(second)
+        let limit = min(160, a.count, b.count)
+        if limit > 0 {
+            for length in stride(from: limit, through: 1, by: -1) {
+                let start = a.count - length
+                var matches = true
+                for offset in 0..<length where a[start + offset] != b[offset] {
+                    matches = false
+                    break
+                }
+                if matches {
+                    var rest = dropPrefix(of: second, normalizedCount: length)
+                    if let last = first.last, last.isPunctuation || last.isWhitespace {
+                        while let head = rest.first, head.isPunctuation || head.isWhitespace {
+                            rest.removeFirst()
+                        }
+                    }
+                    return join(first, rest)
+                }
+            }
+        }
+        return join(first, second)
+    }
+
+    /// Drops the leading characters of `string` that make up the first
+    /// `normalizedCount` normalized scalars.
+    private func dropPrefix(of string: String, normalizedCount: Int) -> String {
+        guard normalizedCount > 0 else { return string }
+        var count = 0
+        var index = string.startIndex
+        while index < string.endIndex, count < normalizedCount {
+            let character = string[index]
+            count += normalizedScalars(String(character)).count
+            index = string.index(after: index)
+        }
+        return String(string[index...])
+    }
+
+    private func join(_ first: String, _ second: String) -> String {
+        guard !first.isEmpty else { return second }
+        guard !second.isEmpty else { return first }
+        if let last = first.unicodeScalars.last, let head = second.unicodeScalars.first,
+           !last.properties.isWhitespace, !head.properties.isWhitespace,
+           last.isASCII, head.isASCII {
+            return first + " " + second
+        }
+        return first + second
+    }
+}
+
+/// Lets the audio tap hand buffers to a preview that may be created a moment
+/// later, once the speech permission callback arrives.
+final class SpeechPreviewBox {
+    private let lock = NSLock()
+    private var preview: LocalSpeechPreview?
+
+    func set(_ preview: LocalSpeechPreview?) {
+        lock.lock()
+        self.preview = preview
+        lock.unlock()
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        let current = preview
+        lock.unlock()
+        current?.append(buffer)
+    }
+
+    func stop() {
+        lock.lock()
+        let current = preview
+        preview = nil
+        lock.unlock()
+        current?.stop()
+    }
+}
+
+/// Records the microphone locally and, once recording stops, transcribes the
+/// whole take with OpenAI's accuracy-focused `gpt-transcribe` model.
+enum VoiceLiveProvider: String, CaseIterable, Identifiable {
+    case local
+    case openAIRealtime
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .local: return "Local (macOS)"
+        case .openAIRealtime: return "OpenAI Realtime (gpt-realtime-whisper)"
+        }
+    }
+}
+
+enum VoiceFinalTranscribeProvider: String, CaseIterable, Identifiable {
+    case openAI
+    case deepSeek
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .openAI: return "OpenAI (gpt-transcribe)"
+        case .deepSeek: return "DeepSeek ASR"
+        }
+    }
+}
+
+enum VoiceDictationSettings {
+    static let liveProviderKey = "voiceLiveProvider"
+    static let finalTranscribeKey = "voiceFinalTranscribe"
+    static let finalProviderKey = "voiceFinalTranscribeProvider"
+
+    static var liveProvider: VoiceLiveProvider {
+        get { VoiceLiveProvider(rawValue: UserDefaults.standard.string(forKey: liveProviderKey) ?? "") ?? .local }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: liveProviderKey) }
+    }
+
+    static var finalTranscribe: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: finalTranscribeKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: finalTranscribeKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: finalTranscribeKey) }
+    }
+
+    static var finalProvider: VoiceFinalTranscribeProvider {
+        get {
+            VoiceFinalTranscribeProvider(rawValue: UserDefaults.standard.string(forKey: finalProviderKey) ?? "") ?? .openAI
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: finalProviderKey) }
+    }
+}
+
 /// Streams microphone audio to OpenAI's Realtime transcription session
-/// (`gpt-realtime-whisper`): words appear while speaking and the final
-/// transcript lands shortly after recording stops.
-final class RealtimeSession {
-    private let queue = DispatchQueue(label: "be.optimize.claudehub.realtime")
+/// (`gpt-realtime-whisper`) so words show up while speaking.
+final class OpenAIRealtimePreview {
+    private let queue = DispatchQueue(label: "be.optimize.claudehub.voice.realtime")
     private let urlSession: URLSession
     private let task: URLSessionWebSocketTask
-    private let model: String
-    private let delay: String
-    private let language: String?
     private var ready = false
     private var closed = false
     private var sending = false
@@ -20,28 +404,22 @@ final class RealtimeSession {
     private var deltaText = ""
 
     var onDelta: ((String) -> Void)?
-    var onCompleted: ((String) -> Void)?
+    var onFinal: ((String) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(key: String, model: String = "gpt-realtime-whisper", delay: String = "low",
-         language: String? = "zh") {
-        let configuration = URLSessionConfiguration.ephemeral
+    init(key: String) {
+        let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
         urlSession = URLSession(configuration: configuration)
         var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?intent=transcription")!)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         task = urlSession.webSocketTask(with: request)
-        self.model = model
-        self.delay = delay
-        self.language = language
     }
 
     func start() {
         task.resume()
         queue.async { [weak self] in
             guard let self else { return }
-            var transcription: [String: Any] = ["model": self.model, "delay": self.delay]
-            if let language = self.language { transcription["language"] = language }
             let update: [String: Any] = [
                 "type": "session.update",
                 "session": [
@@ -49,7 +427,7 @@ final class RealtimeSession {
                     "audio": [
                         "input": [
                             "format": ["type": "audio/pcm", "rate": 24000],
-                            "transcription": transcription,
+                            "transcription": ["model": "gpt-realtime-whisper", "delay": "low"],
                             "turn_detection": NSNull(),
                         ]
                     ],
@@ -152,7 +530,7 @@ final class RealtimeSession {
             }
         case "conversation.item.input_audio_transcription.completed":
             let transcript = object["transcript"] as? String ?? deltaText
-            DispatchQueue.main.async { [weak self] in self?.onCompleted?(transcript) }
+            DispatchQueue.main.async { [weak self] in self?.onFinal?(transcript) }
         case "conversation.item.input_audio_transcription.failed", "error":
             let detail = (object["error"] as? [String: Any])?["message"] as? String
             fail(detail ?? "OpenAI transcription failed.")
@@ -176,6 +554,8 @@ final class RealtimeSession {
     }
 }
 
+/// Records the microphone locally and optionally transcribes the whole take
+/// with OpenAI's accuracy-focused `gpt-transcribe` model.
 @MainActor
 final class VoiceInputModel: NSObject, ObservableObject {
     enum Phase: Equatable {
@@ -187,26 +567,52 @@ final class VoiceInputModel: NSObject, ObservableObject {
     @Published var draft = ""
     @Published private(set) var phase: Phase = .idle
     @Published var error: String?
+    /// A soft message, e.g. the final gpt-transcribe pass failed and the live
+    /// text was kept instead.
+    @Published var notice: String?
     @Published private(set) var recordingStartedAt: Date?
     /// Counts successful transcriptions, so the input is inserted once.
     @Published private(set) var completedTranscriptions = 0
     /// Current microphone loudness, 0...1, for the recording waveform.
     @Published private(set) var level: Double = 0
-    /// Words streaming in while speaking.
+    /// Live words while speaking.
     @Published private(set) var partial = ""
+    /// True while the transcription will be delivered to another app, so the
+    /// in-terminal card stays out of the way of the global panel.
+    @Published var deliversExternally = false
+
+    /// Called once a recording completes with the final text (possibly empty).
+    var onCompletedText: ((String) -> Void)?
+    /// Called when live realtime text is ready before the optional final pass.
+    var onProvisionalText: ((String) -> Void)?
+    /// Called when recording fails, with a message for the user.
+    var onErrorText: ((String) -> Void)?
+    /// Called when the final pass failed but live text was kept.
+    var onNoticeText: ((String) -> Void)?
 
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var tapInstalled = false
-    private var session: RealtimeSession?
-    private var prewarmed: RealtimeSession?
+    private var writer: AudioFileWriter?
+    private var previewBox: SpeechPreviewBox?
+    private var realtimeSession: OpenAIRealtimePreview?
     private var apiKey: String?
+    private var deepSeekKey: String?
+    private var keysResolved = false
     private var resolvingKey = false
     private var finishTimer: Timer?
-    /// Bumped whenever a recording ends or is cancelled, so late callbacks
-    /// from an old session are ignored.
+    private var liveFinalTimer: Timer?
+    private var transcribeTask: Task<Void, Never>?
+    /// Bumped whenever a recording ends or is cancelled, so late results from
+    /// an older take are ignored.
     private var generation = 0
-    private var latestText = ""
+
+    private var activeProvider: VoiceLiveProvider = .local
+    private var activeFinalProvider: VoiceFinalTranscribeProvider = .openAI
+    private var activeUseFinalTranscribe = false
+    private var latestStreamingText = ""
+    private var liveFinalText: String?
+    private var provisionalDelivered = false
 
     var toggleTitle: String {
         switch phase {
@@ -224,18 +630,18 @@ final class VoiceInputModel: NSObject, ObservableObject {
         }
     }
 
-    /// Opens a websocket ahead of time so the first words do not wait on the
-    /// handshake. Called once when the window appears.
+    /// Reads the API keys ahead of time so the first take does not wait on them.
     func warmUp() {
-        guard apiKey == nil, !resolvingKey else { return }
+        guard !keysResolved, !resolvingKey else { return }
         resolvingKey = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let key = Self.readAPIKey()
+            let keys = Self.readAPIKeys()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.resolvingKey = false
-                self.apiKey = key
-                if key != nil { self.prewarmConnection() }
+                self.keysResolved = true
+                self.apiKey = keys.openAI
+                self.deepSeekKey = keys.deepSeek
             }
         }
     }
@@ -243,31 +649,45 @@ final class VoiceInputModel: NSObject, ObservableObject {
     func startRecording() {
         guard phase == .idle else { return }
         error = nil
+        notice = nil
+        let provider = VoiceDictationSettings.liveProvider
+        let useFinal = VoiceDictationSettings.finalTranscribe
+        let finalProvider = VoiceDictationSettings.finalProvider
         requestMicrophonePermission { [weak self] granted in
             guard let self else { return }
             guard granted else {
                 self.error = "Microphone access is off. Allow ClaudeHub in System Settings → Privacy & Security → Microphone."
                 return
             }
-            if let key = self.apiKey {
-                self.startAudio(with: key)
-            } else {
-                self.resolveKeyThenStart()
-            }
+            self.prepareKeys(provider: provider, useFinal: useFinal, finalProvider: finalProvider)
         }
     }
 
-    private func resolveKeyThenStart() {
+    private func prepareKeys(provider: VoiceLiveProvider, useFinal: Bool,
+                             finalProvider: VoiceFinalTranscribeProvider) {
+        let needsOpenAI = provider == .openAIRealtime || (useFinal && finalProvider == .openAI)
+        let needsDeepSeek = useFinal && finalProvider == .deepSeek
+        let missingOpenAI = needsOpenAI && apiKey == nil
+        let missingDeepSeek = needsDeepSeek && deepSeekKey == nil
+        if !missingOpenAI && !missingDeepSeek {
+            startAudio(provider: provider, useFinal: useFinal, finalProvider: finalProvider)
+            return
+        }
+        let name = missingDeepSeek ? "DEEPSEEK_API_KEY" : "OPENAI_API_KEY"
+        if keysResolved {
+            error = "No \(name) found in the environment or ~/.private/files/dev.rc."
+            return
+        }
+        resolvingKey = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let key = Self.readAPIKey()
+            let keys = Self.readAPIKeys()
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.apiKey = key
-                guard let key else {
-                    self.error = "No OPENAI_API_KEY found in the environment or ~/.private/files/dev.rc."
-                    return
-                }
-                self.startAudio(with: key)
+                self.resolvingKey = false
+                self.keysResolved = true
+                self.apiKey = keys.openAI
+                self.deepSeekKey = keys.deepSeek
+                self.prepareKeys(provider: provider, useFinal: useFinal, finalProvider: finalProvider)
             }
         }
     }
@@ -285,25 +705,8 @@ final class VoiceInputModel: NSObject, ObservableObject {
         }
     }
 
-    private func makeSession(key: String) -> RealtimeSession {
-        let realtime = RealtimeSession(key: key)
-        realtime.start()
-        return realtime
-    }
-
-    private func prewarmConnection() {
-        guard prewarmed == nil, phase == .idle, let key = apiKey else { return }
-        let realtime = makeSession(key: key)
-        realtime.onError = { [weak self, weak realtime] _ in
-            DispatchQueue.main.async {
-                guard let self, let realtime, self.prewarmed === realtime else { return }
-                self.prewarmed = nil
-            }
-        }
-        prewarmed = realtime
-    }
-
-    private func startAudio(with key: String) {
+    private func startAudio(provider: VoiceLiveProvider, useFinal: Bool,
+                            finalProvider: VoiceFinalTranscribeProvider) {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
@@ -313,46 +716,59 @@ final class VoiceInputModel: NSObject, ObservableObject {
         }
         guard let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000,
                                          channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: inputFormat, to: target) else {
+              let converter = AVAudioConverter(from: inputFormat, to: target),
+              let writer = AudioFileWriter() else {
             error = "Could not prepare audio for transcription."
             return
         }
 
-        let realtime: RealtimeSession
-        if let existing = prewarmed {
-            realtime = existing
-            prewarmed = nil
-        } else {
-            realtime = makeSession(key: key)
-        }
-
         generation += 1
         let token = generation
-        latestText = ""
         partial = ""
+        latestStreamingText = ""
+        liveFinalText = nil
+        provisionalDelivered = false
         level = 0
+        activeProvider = provider
+        activeFinalProvider = finalProvider
+        activeUseFinalTranscribe = useFinal
+        self.writer = writer
 
-        realtime.onDelta = { [weak self] text in
-            guard let self, self.generation == token, self.phase != .idle else { return }
-            self.latestText = text
-            self.partial = text
-        }
-        realtime.onCompleted = { [weak self] transcript in
-            guard let self, self.generation == token else { return }
-            self.complete(with: transcript.isEmpty ? self.latestText : transcript)
-        }
-        realtime.onError = { [weak self] message in
-            guard let self, self.generation == token else { return }
-            if self.phase == .transcribing, !self.latestText.isEmpty {
-                self.complete(with: self.latestText)
-            } else {
-                self.failRecording(message)
+        var realtime: OpenAIRealtimePreview?
+        if provider == .openAIRealtime {
+            guard let key = apiKey else {
+                writer.cancel()
+                self.writer = nil
+                error = "No OPENAI_API_KEY found in the environment or ~/.private/files/dev.rc."
+                return
             }
+            let session = OpenAIRealtimePreview(key: key)
+            session.onDelta = { [weak self] text in
+                guard let self, self.generation == token, self.phase != .idle else { return }
+                self.latestStreamingText = text
+                self.partial = text
+            }
+            session.onFinal = { [weak self] text in
+                guard let self, self.generation == token else { return }
+                self.handleRealtimeFinal(text)
+            }
+            session.onError = { [weak self] message in
+                guard let self, self.generation == token else { return }
+                self.handleRealtimeError(message)
+            }
+            session.start()
+            self.realtimeSession = session
+            realtime = session
+        } else {
+            self.realtimeSession = nil
         }
-        session = realtime
+
+        let previewBox = SpeechPreviewBox()
+        self.previewBox = previewBox
 
         let ratio = target.sampleRate / inputFormat.sampleRate
         input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+            if provider == .local { previewBox.append(buffer) }
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
             if let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) {
                 var conversionError: NSError?
@@ -368,7 +784,8 @@ final class VoiceInputModel: NSObject, ObservableObject {
                 }
                 if status != .error, out.frameLength > 0, let samples = out.int16ChannelData?[0] {
                     let data = Data(bytes: samples, count: Int(out.frameLength) * MemoryLayout<Int16>.size)
-                    realtime.append(audioBase64: data.base64EncodedString())
+                    writer.append(data)
+                    realtime?.append(audioBase64: data.base64EncodedString())
                 }
             }
             if let channel = buffer.floatChannelData?[0] {
@@ -390,6 +807,10 @@ final class VoiceInputModel: NSObject, ObservableObject {
             engine.prepare()
             try engine.start()
         } catch {
+            writer.cancel()
+            self.writer = nil
+            realtimeSession?.close()
+            realtimeSession = nil
             failRecording("Could not start recording: \(error.localizedDescription)")
             return
         }
@@ -398,6 +819,37 @@ final class VoiceInputModel: NSObject, ObservableObject {
         self.converter = converter
         recordingStartedAt = Date()
         phase = .recording
+        if provider == .local {
+            startSpeechPreview(for: token, box: previewBox)
+        }
+    }
+
+    /// Best-effort live words from the on-device recognizer; if speech access
+    /// is off the recording and the final gpt-transcribe result still work.
+    private func startSpeechPreview(for token: Int, box: SpeechPreviewBox) {
+        let begin: () -> Void = { [weak self] in
+            guard let self, self.generation == token, self.phase == .recording,
+                  let preview = LocalSpeechPreview() else { return }
+            preview.onPartial = { [weak self] text in
+                guard let self, self.generation == token, self.phase != .idle else { return }
+                self.latestStreamingText = text
+                self.partial = text
+            }
+            preview.start()
+            box.set(preview)
+        }
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            begin()
+        case .notDetermined:
+            SFSpeechRecognizer.requestAuthorization { status in
+                DispatchQueue.main.async {
+                    if status == .authorized { begin() }
+                }
+            }
+        default:
+            break
+        }
     }
 
     private func noteMeter(_ rms: Float) {
@@ -407,58 +859,230 @@ final class VoiceInputModel: NSObject, ObservableObject {
         level = level * 0.6 + target * 0.4
     }
 
-    func stopAndTranscribe() {
-        guard phase == .recording else { return }
-        phase = .transcribing
-        teardownAudio(keepSession: true)
-        session?.commit()
+    private func handleRealtimeFinal(_ text: String) {
+        guard phase != .idle else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = liveFallbackText()
+        let final = trimmed.isEmpty ? fallback : trimmed
+        guard !final.isEmpty else { return }
+        liveFinalText = final
+        latestStreamingText = final
+        if phase == .transcribing {
+            if !activeUseFinalTranscribe {
+                complete(with: final)
+            } else if activeProvider == .openAIRealtime {
+                deliverProvisional(final)
+            }
+        }
+    }
 
-        // The final result normally lands right away; if it does not, use the
-        // last streamed words instead of making the user wait.
-        let fallback = latestText
+    private func handleRealtimeError(_ message: String) {
+        guard phase != .idle else { return }
+        if phase == .transcribing {
+            if !activeUseFinalTranscribe {
+                let text = liveFallbackText()
+                if !text.isEmpty { complete(with: text) } else { failRecording(message) }
+            } else if activeProvider == .openAIRealtime {
+                deliverProvisional(liveFallbackText())
+            }
+        }
+    }
+
+    private func deliverProvisional(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !provisionalDelivered, !trimmed.isEmpty else { return }
+        provisionalDelivered = true
+        onProvisionalText?(trimmed)
+    }
+
+    private func liveFallbackText() -> String {
+        let final = (liveFinalText ?? latestStreamingText).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !final.isEmpty { return final }
+        return partial.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func stopAndTranscribe() {
+        guard phase == .recording, let writer = self.writer else { return }
+        let duration = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let provider = activeProvider
+        let useFinal = activeUseFinalTranscribe
+        let finalProvider = activeFinalProvider
+        self.writer = nil
+        phase = .transcribing
+        teardownAudio()
+        if provider == .openAIRealtime { realtimeSession?.commit() }
+
+        let url = writer.finish()
+
+        if !useFinal {
+            switch provider {
+            case .local:
+                complete(with: liveFallbackText())
+            case .openAIRealtime:
+                startLiveFinalTimer(seconds: 3.0)
+            }
+            return
+        }
+
+        // A realtime session delivers its own full sentence quickly; it goes
+        // in first as a provisional result while gpt-transcribe runs.
+        if provider == .openAIRealtime {
+            startProvisionalTimer(seconds: 1.5)
+        }
+
         let token = generation
+        guard let url else {
+            finishWithLiveFallback(failure: "Could not finish the recording.")
+            return
+        }
+        let key: String?
+        let keyName: String
+        let providerName: String
+        switch finalProvider {
+        case .openAI:
+            key = apiKey
+            keyName = "OPENAI_API_KEY"
+            providerName = "gpt-transcribe"
+        case .deepSeek:
+            key = deepSeekKey
+            keyName = "DEEPSEEK_API_KEY"
+            providerName = "DeepSeek ASR"
+        }
+        guard let key else {
+            try? FileManager.default.removeItem(at: url)
+            finishWithLiveFallback(failure: "No \(keyName) found in the environment or ~/.private/files/dev.rc.")
+            return
+        }
+
+        let timeout = max(10, min(30, 6 + duration * 0.2))
         finishTimer?.invalidate()
-        let timer = Timer(timeInterval: 6.0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token, self.phase == .transcribing else { return }
-                self.complete(with: fallback)
+                self.finishWithLiveFallback(failure: "\(providerName) timed out.")
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         finishTimer = timer
+
+        transcribeTask?.cancel()
+        transcribeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let text: String
+                switch finalProvider {
+                case .openAI:
+                    text = try await Self.transcribe(fileAt: url, key: key)
+                case .deepSeek:
+                    text = try await Self.transcribeDeepSeek(fileAt: url, key: key)
+                }
+                try? FileManager.default.removeItem(at: url)
+                await MainActor.run {
+                    guard let self, self.generation == token else { return }
+                    self.complete(with: text)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                await MainActor.run {
+                    guard let self, self.generation == token else { return }
+                    let message = (error as? TranscriptionError)?.message ?? error.localizedDescription
+                    self.finishWithLiveFallback(failure: message)
+                }
+            }
+        }
+    }
+
+    private func startLiveFinalTimer(seconds: TimeInterval) {
+        liveFinalTimer?.invalidate()
+        let token = generation
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.phase == .transcribing else { return }
+                self.complete(with: self.liveFallbackText())
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        liveFinalTimer = timer
+    }
+
+    private func startProvisionalTimer(seconds: TimeInterval) {
+        liveFinalTimer?.invalidate()
+        let token = generation
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.phase == .transcribing else { return }
+                self.deliverProvisional(self.liveFallbackText())
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        liveFinalTimer = timer
+    }
+
+    /// The final pass failed or timed out: keep whatever live text we have,
+    /// and say so when that text came from the realtime stream.
+    private func finishWithLiveFallback(failure: String) {
+        let live = liveFallbackText()
+        if activeProvider == .openAIRealtime {
+            deliverProvisional(live)
+        }
+        if !live.isEmpty {
+            let message = "\(failure) Kept the live transcription instead."
+            notice = message
+            onNoticeText?(message)
+            complete(with: live)
+        } else {
+            failRecording(failure)
+        }
     }
 
     /// Stops everything without inserting anything.
     func cancel() {
         generation += 1
-        teardownAudio(keepSession: false)
+        stopTranscriptionWork()
+        teardownAudio()
+        writer?.cancel()
+        writer = nil
         phase = .idle
         error = nil
-        prewarmConnection()
+        notice = nil
+        partial = ""
     }
 
     private func complete(with text: String) {
         generation += 1
-        teardownAudio(keepSession: false)
+        stopTranscriptionWork()
+        teardownAudio()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         phase = .idle
-        prewarmConnection()
-        guard !trimmed.isEmpty else { return }
-        draft = trimmed
-        completedTranscriptions += 1
+        partial = ""
+        if !trimmed.isEmpty {
+            draft = trimmed
+            completedTranscriptions += 1
+        }
+        onCompletedText?(trimmed)
     }
 
     private func failRecording(_ message: String) {
         generation += 1
-        teardownAudio(keepSession: false)
+        stopTranscriptionWork()
+        teardownAudio()
         phase = .idle
         error = message
-        prewarmConnection()
+        partial = ""
+        onErrorText?(message)
     }
 
-    private func teardownAudio(keepSession: Bool) {
+    private func stopTranscriptionWork() {
         finishTimer?.invalidate()
         finishTimer = nil
+        liveFinalTimer?.invalidate()
+        liveFinalTimer = nil
+        transcribeTask?.cancel()
+        transcribeTask = nil
+        realtimeSession?.close()
+        realtimeSession = nil
+    }
+
+    private func teardownAudio() {
         if tapInstalled, let engine {
             engine.inputNode.removeTap(onBus: 0)
         }
@@ -466,34 +1090,210 @@ final class VoiceInputModel: NSObject, ObservableObject {
         engine?.stop()
         engine = nil
         converter = nil
-        if !keepSession {
-            session?.close()
-            session = nil
-            partial = ""
-        }
+        previewBox?.stop()
+        previewBox = nil
         recordingStartedAt = nil
         level = 0
     }
 
-    nonisolated private static func readAPIKey() -> String? {
-        if let value = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
-            return value
-        }
+    nonisolated private static func readAPIKeys() -> (openAI: String?, deepSeek: String?) {
+        var openAI = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var deepSeek = ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if openAI?.isEmpty == true { openAI = nil }
+        if deepSeek?.isEmpty == true { deepSeek = nil }
+        if openAI != nil && deepSeek != nil { return (openAI, deepSeek) }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", "source \"$HOME/.shrc\" >/dev/null 2>&1; printf %s \"$OPENAI_API_KEY\""]
+        process.arguments = ["-lc", "source \"$HOME/.shrc\" >/dev/null 2>&1; printf '%s\\n%s' \"$OPENAI_API_KEY\" \"$DEEPSEEK_API_KEY\""]
         process.standardError = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
-        do { try process.run() } catch { return nil }
+        do { try process.run() } catch { return (openAI, deepSeek) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0,
-              let value = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty else { return nil }
-        return value
+              let output = String(data: data, encoding: .utf8) else { return (openAI, deepSeek) }
+        let parts = output.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if openAI == nil, parts.count > 0, !parts[0].isEmpty { openAI = parts[0] }
+        if deepSeek == nil, parts.count > 1, !parts[1].isEmpty { deepSeek = parts[1] }
+        return (openAI, deepSeek)
+    }
+
+    // MARK: - gpt-transcribe
+
+    nonisolated private static func transcribe(fileAt url: URL, key: String) async throws -> String {
+        let boundary = "----ClaudeHubVoice\(UUID().uuidString)"
+        var body = Data()
+        func field(_ string: String) { body.append(Data(string.utf8)) }
+        field("--\(boundary)\r\n")
+        field("Content-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n")
+        field("--\(boundary)\r\n")
+        field("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+        field("Content-Type: audio/wav\r\n\r\n")
+        body.append(try Data(contentsOf: url))
+        field("\r\n--\(boundary)--\r\n")
+
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 600
+        configuration.waitsForConnectivity = true
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        var lastError: Error?
+        for attempt in 1...3 {
+            var request = URLRequest(url: URL(string: "https://api.openai.com/v1/audio/transcriptions")!)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+            request.timeoutInterval = 300
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw TranscriptionError("Transcription failed: no response from OpenAI.")
+                }
+                if http.statusCode == 200 {
+                    struct Response: Decodable { let text: String }
+                    return try JSONDecoder().decode(Response.self, from: data).text
+                }
+                var detail = String(data: data, encoding: .utf8) ?? ""
+                if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let error = object["error"] as? [String: Any],
+                   let message = error["message"] as? String {
+                    detail = message
+                }
+                let message = "gpt-transcribe failed (\(http.statusCode)): \(detail.prefix(200))"
+                if (500...599).contains(http.statusCode), attempt < 3 {
+                    lastError = TranscriptionError(message)
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                throw TranscriptionError(message)
+            } catch let error as TranscriptionError {
+                throw error
+            } catch {
+                lastError = error
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                throw TranscriptionError("Network error talking to OpenAI: \(error.localizedDescription). Please try again.")
+            }
+        }
+        throw TranscriptionError(lastError?.localizedDescription ?? "Transcription failed.")
+    }
+
+    // MARK: - DeepSeek ASR
+
+    nonisolated private static func transcribeDeepSeek(fileAt url: URL, key: String) async throws -> String {
+        let data = try Data(contentsOf: url)
+        guard data.count > 44 else { throw TranscriptionError("The recording was empty.") }
+        let pcm = data.dropFirst(44)
+        // DeepSeek accepts at most 120 s / 8 MiB per request; slice at 110 s.
+        let maxChunk = 110 * 24000 * 2
+        var chunks: [Data] = []
+        if pcm.count <= maxChunk {
+            chunks = [Data(data)]
+        } else {
+            var offset = pcm.startIndex
+            while offset < pcm.endIndex {
+                let end = pcm.index(offset, offsetBy: maxChunk, limitedBy: pcm.endIndex) ?? pcm.endIndex
+                let part = Data(pcm[offset..<end])
+                chunks.append(AudioFileWriter.wavHeader(dataBytes: part.count) + part)
+                offset = end
+            }
+        }
+        var pieces: [String] = []
+        for chunk in chunks {
+            let text = try await deepSeekOnce(wavData: chunk, key: key)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { pieces.append(trimmed) }
+        }
+        return joinTranscriptionPieces(pieces)
+    }
+
+    nonisolated private static func joinTranscriptionPieces(_ pieces: [String]) -> String {
+        var result = ""
+        for piece in pieces {
+            guard !result.isEmpty else { result = piece; continue }
+            if let last = result.unicodeScalars.last, let head = piece.unicodeScalars.first,
+               last.isASCII, head.isASCII,
+               (last.properties.isAlphabetic || last.properties.numericType != nil),
+               (head.properties.isAlphabetic || head.properties.numericType != nil) {
+                result += " "
+            }
+            result += piece
+        }
+        return result
+    }
+
+    nonisolated private static func deepSeekOnce(wavData: Data, key: String) async throws -> String {
+        let boundary = "----ClaudeHubVoice\(UUID().uuidString)"
+        var body = Data()
+        func field(_ string: String) { body.append(Data(string.utf8)) }
+        field("--\(boundary)\r\n")
+        field("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+        field("Content-Type: audio/wav\r\n\r\n")
+        body.append(wavData)
+        field("\r\n--\(boundary)--\r\n")
+
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 600
+        configuration.waitsForConnectivity = true
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        var lastError: Error?
+        for attempt in 1...3 {
+            var request = URLRequest(url: URL(string: "https://api.deepseek.com/v1/tools/asr")!)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+            request.timeoutInterval = 300
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw TranscriptionError("DeepSeek ASR: no response.")
+                }
+                if http.statusCode == 200 {
+                    struct Response: Decodable { let text: String }
+                    return try JSONDecoder().decode(Response.self, from: data).text
+                }
+                var detail = String(data: data, encoding: .utf8) ?? ""
+                if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let error = object["error"] as? [String: Any],
+                       let message = error["message"] as? String {
+                        detail = message
+                    } else if let message = object["message"] as? String {
+                        detail = message
+                    }
+                }
+                let message = "DeepSeek ASR failed (\(http.statusCode)): \(detail.prefix(200))"
+                if [429, 500, 502, 503, 504].contains(http.statusCode), attempt < 3 {
+                    lastError = TranscriptionError(message)
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                throw TranscriptionError(message)
+            } catch let error as TranscriptionError {
+                throw error
+            } catch {
+                lastError = error
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                throw TranscriptionError("Network error talking to DeepSeek: \(error.localizedDescription). Please try again.")
+            }
+        }
+        throw TranscriptionError(lastError?.localizedDescription ?? "DeepSeek ASR failed.")
     }
 }
 
