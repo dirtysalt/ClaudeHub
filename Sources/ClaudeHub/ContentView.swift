@@ -757,7 +757,8 @@ struct ContentView: View {
             } else {
                 TerminalHostView(tab: tab,
                                  generation: terminalManager.generation,
-                                 isFocused: isFocused)
+                                 isFocused: isFocused,
+                                 isLive: { tabs.tab(withID: tab.id) != nil })
                     .background(terminalBackground)
                     .overlay(alignment: .bottomLeading) {
                         if isFocused {
@@ -892,6 +893,7 @@ struct ContentView: View {
             return
         }
         let ownShells = terminalManager.liveShellPIDs()
+        TerminalManager.switchLog("openInHub session=\(session.id.prefix(8)) title=\(session.title) profile=\(profile ?? "nil") launch=\(launch ?? "nil") signedIn=\(signedIn) existingTab=\(tabs.tab(forSessionID: session.id)?.id ?? "nil") existingProfile=\(tabs.tab(forSessionID: session.id)?.launchProfile ?? "nil") ownShells=\(ownShells.sorted())")
         // Looking for a running claude / tmux window runs subprocesses; keep
         // them off the main thread, where this is called from a view update.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -908,8 +910,10 @@ struct ContentView: View {
                 if occupants.isEmpty { break }
                 usleep(100_000)
             }
+            TerminalManager.switchLog("openInHub async done session=\(session.id.prefix(8)) occupants=\(occupants.map(\.pid))")
             DispatchQueue.main.async {
                 if occupants.isEmpty {
+                    TerminalManager.switchLog("openInHub calling openSession session=\(session.id.prefix(8)) launch=\(launch ?? "nil")")
                     tabs.openSession(session, profile: profile, signedIn: signedIn, launch: launch)
                     if launch != nil {
                         // The new process picks its model at launch; rescan soon
@@ -1524,6 +1528,7 @@ struct ContentView: View {
 private struct TabStrip: View {
     let pane: Int
     @EnvironmentObject var tabs: TabsModel
+    @EnvironmentObject var store: SessionStore
     @ObservedObject var terminalManager = TerminalManager.shared
     @ObservedObject var accounts: AccountStore
     /// The chip the pointer is over while a tab is being dragged.
@@ -1568,7 +1573,9 @@ private struct TabStrip: View {
                             restart: {
                                 terminalManager.relaunch(tab)
                             },
-                            close: { tabs.close(tab.id) }
+                            close: { tabs.close(tab.id) },
+                            modelBadge: tab.sessionID.flatMap { store.session(withID: $0)?.modelBadge },
+                            modelLabel: tab.sessionID.flatMap { store.session(withID: $0)?.modelLabel }
                         )
                         // Drop a tab on one of its neighbours to put it there,
                         // so a project's tabs stand in the order the work is in
@@ -1888,6 +1895,9 @@ private struct TabChip: View {
     let canSplit: Bool
     let restart: () -> Void
     let close: () -> Void
+    /// Actual model from the external script; the launch profile is fallback.
+    var modelBadge: String? = nil
+    var modelLabel: String? = nil
 
     @State private var hovering = false
 
@@ -1981,12 +1991,16 @@ private struct TabChip: View {
                 AgentTag(agent: .opencode)
             } else if tab.isConversation {
                 if let launch = LaunchProfiles.resolve(tab.launchProfile) {
-                    Text(launch.badge.uppercased())
+                    let badge = (modelBadge ?? launch.badge).uppercased()
+                    let help = modelLabel.map {
+                        "\($0) — runs with \(launch.name): \(launch.command)"
+                    } ?? "Runs with \(launch.name): \(launch.command)"
+                    Text(badge)
                         .font(.system(size: 8, weight: .bold))
                         .padding(.horizontal, 3)
                         .padding(.vertical, 1)
                         .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
-                        .help("Runs with \(launch.name): \(launch.command)")
+                        .help(help)
                 } else {
                     AgentTag(agent: .claude)
                 }

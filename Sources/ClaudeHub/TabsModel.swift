@@ -152,7 +152,7 @@ final class TabsModel: ObservableObject {
                 tab = TerminalTab(id: Self.tabID(session: entry.sessionID, profile: profile),
                                   title: entry.title, cwd: entry.cwd, kind: .resume(entry.sessionID),
                                   profile: entry.profile, pinnedToSignedIn: entry.pinnedToSignedIn,
-                                  chatName: entry.title, launchProfile: entry.launchProfile)
+                                  chatName: entry.title, launchProfile: LaunchProfiles.autoProfileName)
             }
             guard !tabs.contains(where: { $0.id == tab.id }) else { continue }
             append(tab)
@@ -194,17 +194,20 @@ final class TabsModel: ObservableObject {
             }
         }
         if let launch {
+            let openTab = tab(forSessionID: session.id)
+            TerminalManager.switchLog("openSession launch=\(launch) session=\(session.id.prefix(8)) signedIn=\(signedIn) profileParam=\(profile ?? "nil") existingTab=\(openTab?.id ?? "nil") existingProfile=\(openTab?.launchProfile ?? "nil") tabs=\(tabs.count)")
             LaunchProfiles.remember(launch, for: session.id)
             // Already open: the same conversation, restarted with the
-            // command picked for it.
+            // command picked for it. Relaunch even when the profile name is
+            // unchanged — its command may have been edited, or the process
+            // may still be running with another model from before.
             if let open = tab(forSessionID: session.id),
                let index = tabs.firstIndex(where: { $0.id == open.id }) {
-                if tabs[index].launchProfile != launch {
-                    tabs[index].launchProfile = launch
-                    TerminalManager.shared.relaunch(tabs[index])
-                }
+                tabs[index].launchProfile = launch
+                TerminalManager.shared.relaunch(tabs[index])
                 return show(open.id)
             }
+            TerminalManager.switchLog("openSession launch=\(launch) no existing tab, appending new tab")
         }
         // Same session under another account is a separate tab, not a clash.
         let id = Self.tabID(session: session.id, profile: signedIn ? "signed-in" : profile)
@@ -229,7 +232,9 @@ final class TabsModel: ObservableObject {
             profile: profile,
             pinnedToSignedIn: signedIn,
             chatName: session.title,
-            launchProfile: launch ?? LaunchProfiles.remembered(for: session.id)
+            // Normal open / default resume follows the session's last model
+            // (Auto = run-claude); only an explicit Resume With sets a profile.
+            launchProfile: launch ?? LaunchProfiles.autoProfileName
         ))
     }
 

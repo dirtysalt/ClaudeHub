@@ -21,6 +21,15 @@ final class SessionStore: ObservableObject {
     /// read the folder before the change, so one more runs after it.
     private var refreshAgain = false
 
+    func session(withID id: String) -> ClaudeSession? {
+        for project in projects {
+            if let session = project.sessions.first(where: { $0.id == id }) {
+                return session
+            }
+        }
+        return nil
+    }
+
     func refresh() {
         guard !isLoading else { return refreshAgain = true }
         isLoading = true

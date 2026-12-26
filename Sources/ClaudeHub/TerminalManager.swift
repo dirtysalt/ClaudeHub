@@ -12,6 +12,30 @@ final class TerminalManager: NSObject, ObservableObject {
     /// Bumped when a process ends/restarts so views and status dots update.
     @Published private(set) var generation = 0
 
+    private static let switchLogFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    /// Diagnostic log for profile/model switches. Off by default; enable with
+    /// `CLAUDEHUB_DEBUG_SWITCH=1` or by creating `/tmp/claudehub-debug-switch`.
+    static func switchLog(_ message: String) {
+        let enabled = ProcessInfo.processInfo.environment["CLAUDEHUB_DEBUG_SWITCH"] == "1"
+            || FileManager.default.fileExists(atPath: "/tmp/claudehub-debug-switch")
+        guard enabled else { return }
+        let line = "\(switchLogFormatter.string(from: Date())) [swift pid=\(ProcessInfo.processInfo.processIdentifier)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let url = URL(fileURLWithPath: "/tmp/claudehub-switch.log")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
     /// What each tab's terminal is doing right now, refreshed on a timer by
     /// reading the visible screen — see `TerminalActivity`.
     @Published private(set) var activity: [String: TerminalActivity] = [:]
@@ -24,6 +48,9 @@ final class TerminalManager: NSObject, ObservableObject {
     private static let backgroundEvery = 4
 
     private var terminals: [String: LocalProcessTerminalView] = [:]
+    /// Launch profile each cached terminal was created with, so a reused tab
+    /// id never serves a process started with a different profile/model.
+    private var launchedWithProfile: [String: String] = [:]
     /// The saved account each live terminal was actually launched with (nil =
     /// the signed-in one). A tab keeps the account it started on, so this is
     /// the only honest answer to "what am I burning limits on in this tab".
@@ -354,7 +381,17 @@ final class TerminalManager: NSObject, ObservableObject {
     }
 
     func terminal(for tab: TerminalTab) -> LocalProcessTerminalView {
-        if let existing = terminals[tab.id] { return existing }
+        let profileKey = tab.launchProfile ?? "nil"
+        if let existing = terminals[tab.id] {
+            if launchedWithProfile[tab.id] == profileKey {
+                Self.switchLog("terminal cache hit tab=\(tab.id) session=\(tab.sessionID ?? "-") profile=\(profileKey) pid=\(existing.process.shellPid)")
+                return existing
+            }
+            Self.switchLog("terminal stale cache tab=\(tab.id) wanted=\(profileKey) had=\(launchedWithProfile[tab.id] ?? "nil") pid=\(existing.process.shellPid) — replacing")
+            terminals.removeValue(forKey: tab.id)
+            ChildReaper.terminate(existing, force: true)
+        }
+        Self.switchLog("terminal create tab=\(tab.id) kind=\(tab.kind) session=\(tab.sessionID ?? "-") profile=\(profileKey)")
 
         let view = DroppableTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         view.tabID = tab.id
@@ -395,7 +432,10 @@ final class TerminalManager: NSObject, ObservableObject {
 
         switch tab.kind {
         case .resume(let sessionID):
-            start(view, envArray, launchLine("--resume", sessionID, profile: tab.launchProfile), in: tab.cwd)
+            let line = launchLine("--resume", sessionID, profile: tab.launchProfile)
+            Self.switchLog("terminal start resume tab=\(tab.id) session=\(sessionID) profile=\(tab.launchProfile ?? "nil") line=\(line)")
+            start(view, envArray, line, in: tab.cwd)
+            Self.switchLog("terminal started tab=\(tab.id) shellPid=\(view.process.shellPid)")
         case .newSession(let sessionID):
             // ⌘N — a fresh Claude session in the tab's folder, under the id the
             // tab was opened with, so the sidebar row and this tab are the same
@@ -431,6 +471,7 @@ final class TerminalManager: NSObject, ObservableObject {
 
         deadTabs.remove(tab.id)
         terminals[tab.id] = view
+        launchedWithProfile[tab.id] = profileKey
         folders[tab.id] = tab.cwd
         return view
     }
@@ -526,6 +567,7 @@ final class TerminalManager: NSObject, ObservableObject {
     /// A live process is stopped first: dropping the reference would leave it
     /// running on the old account, still holding that token, invisible.
     func relaunch(_ tab: TerminalTab) {
+        Self.switchLog("relaunch enter tab=\(tab.id) session=\(tab.sessionID ?? "-") profile=\(tab.launchProfile ?? "nil") hasView=\(terminals[tab.id] != nil) dead=\(deadTabs.contains(tab.id)) oldPid=\(terminals[tab.id]?.process.shellPid ?? 0)")
         if let view = terminals.removeValue(forKey: tab.id), !deadTabs.contains(tab.id) {
             // Switching account restarts the session; what you were halfway
             // through typing should survive that — including the pastes in it,
@@ -538,10 +580,13 @@ final class TerminalManager: NSObject, ObservableObject {
             // replay binds the new ones. The image files stay: the plan holds
             // them.
             PasteMemory.shared.forget(tab: tab.id, deletingImages: false)
-            ChildReaper.terminate(view)
+            // Take the old process (and the claude under its shell) out before
+            // the new terminal starts on the same session.
+            ChildReaper.terminate(view, force: true)
         }
         launchedProfile[tab.id] = nil
         fellBack[tab.id] = nil
+        launchedWithProfile[tab.id] = nil
         forgetBackgroundWork(of: tab.id)
         deadTabs.remove(tab.id)
         generation += 1
@@ -653,6 +698,7 @@ final class TerminalManager: NSObject, ObservableObject {
         }
         launchedProfile[tabID] = nil
         fellBack[tabID] = nil
+        launchedWithProfile[tabID] = nil
         pendingRestores[tabID] = nil
         PasteMemory.shared.forget(tab: tabID, deletingImages: true)
         finishedAt[tabID] = nil

@@ -20,19 +20,27 @@ enum ChildReaper {
     /// A child still there this long after SIGTERM gets SIGKILL.
     private static let grace: TimeInterval = 10
 
-    static func terminate(_ view: LocalProcessTerminalView) {
+    static func terminate(_ view: LocalProcessTerminalView, force: Bool = false) {
         // Read both before terminate(), which marks the process stopped. A
         // child that already exited was collected by SwiftTerm's own monitor,
         // and its pid may by now belong to another child of ours.
         let pid = view.process.shellPid
         let live = view.process.running
-        // A shell that ran a launch profile (`zsh -c '...; run-claude-...'`)
-        // leaves claude in the same process group; SIGTERM to the shell alone
-        // would leave claude running with no terminal.
+        // A shell that ran a launch profile (`zsh -c '...; source ~/.shrc;
+        // run-claude ...'`) leaves claude in the same process group; SIGTERM to
+        // the shell alone would leave claude running with no terminal.
         let groupLeader = live && pid > 0 && getpgid(pid) == pid
         view.terminate()
         guard live, pid > 0 else { return }
-        if groupLeader { kill(-pid, SIGTERM) }
+        if force {
+            // A relaunch starts a new claude on the same session right away;
+            // an old one still shutting down would still own it and win.
+            TerminalManager.switchLog("reaper force kill pid=\(pid) groupLeader=\(groupLeader)")
+            if groupLeader { kill(-pid, SIGKILL) }
+            kill(pid, SIGKILL)
+        } else if groupLeader {
+            kill(-pid, SIGTERM)
+        }
         collect(pid)
     }
 

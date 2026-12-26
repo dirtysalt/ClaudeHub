@@ -80,6 +80,13 @@ enum LaunchProfiles {
         named(UserDefaults.standard.string(forKey: defaultKey)) ?? all.first
     }
 
+    /// The profile normal resume/takeover uses: the first one without an
+    /// explicit --ext-* choice (i.e. `Auto = run-claude`), falling back to
+    /// the default profile.
+    static var autoProfileName: String? {
+        all.first { !$0.command.contains("--ext-") }?.name ?? defaultProfile?.name
+    }
+
     /// What a tab asking for `name` runs: that profile, or the default.
     static func resolve(_ name: String?) -> LaunchProfile? {
         named(name) ?? defaultProfile

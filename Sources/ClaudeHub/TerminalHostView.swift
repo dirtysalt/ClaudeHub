@@ -10,6 +10,10 @@ struct TerminalHostView: NSViewRepresentable {
     /// every layout pass would otherwise pull the caret back to whichever drew
     /// last.
     var isFocused = true
+    /// False once the tab has been closed: a disappearing view still gets an
+    /// update pass, and recreating its process then would leave a zombie
+    /// terminal that a reopened tab with the same id would pick up.
+    var isLive: () -> Bool = { true }
 
     private static let leftInset: CGFloat = 12
 
@@ -24,6 +28,7 @@ struct TerminalHostView: NSViewRepresentable {
     }
 
     private func attach(to container: NSView) {
+        guard isLive() else { return }
         let terminal = TerminalManager.shared.terminal(for: tab)
         guard terminal.superview !== container else { return }
 

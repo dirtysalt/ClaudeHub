@@ -16,7 +16,7 @@ ClaudeHub's Launch Profiles live in UserDefaults (`be.optimize.claudehub`):
 Current profiles:
 
 ```
-Default = run-claude
+Auto = run-claude
 dsv4-flash = run-claude --ext-model deepseek-flash
 dsv4-pro = run-claude --ext-model deepseek-v4-pro
 claude-code = run-claude --ext-model opus
@@ -27,8 +27,9 @@ Semantics:
 - **New session** uses the selected profile's command; no `--ext-*` flags means
   native Claude.
 - **Resume** (`--resume <id>` appended by `TerminalManager.launchLine`):
-  - `Default = run-claude` (no `--ext-*`): `run-claude` reads the session's last
-    model from the transcript and uses the matching provider/model;
+  - `Auto = run-claude` (no `--ext-*`, first profile so shown as the
+    default): `run-claude` reads the session's last model from the transcript
+    and uses the matching provider/model;
   - an explicit profile (`Resume With → ...`) passes `--ext-model`/`--ext-provider`
     and overrides the historical model, so it can switch DeepSeek ↔ Claude. On
     an already-open tab, `Resume With` relaunches the tab.
@@ -36,9 +37,13 @@ Semantics:
   a tmux session (same `openSession` -> `run-claude --resume` path).
 - `Claude → Launch With` only changes the default for new sessions; it does not
   affect an open tab or an existing session.
-- A remembered profile (`sessionLaunchProfiles`) takes precedence on a normal
-  sidebar click. If the profile carries `--ext-model`, it forces that model on
-  resume.
+- Normal sidebar open / default resume / tmux takeover always uses the `Auto`
+  (`run-claude`) profile: it follows the session's last transcript model, with
+  native Claude (`--model opus`) as the fallback when no model is recorded.
+  `sessionLaunchProfiles` no longer overrides a normal open; only an explicit
+  `Resume With` choice switches models.
+- Restored tabs at launch also resume on `Auto`; the saved profile is kept only
+  as a tab id/account artifact, not as a forced model.
 
 ## 2. External scripts (private repo)
 
@@ -118,9 +123,10 @@ session name, prints `resume <id> (model: ...)`, then calls
 
 ## 3. ClaudeHub display and refresh
 
-- Tab chip shows the launch profile badge (`DF`/`DP`/`CL`, from
-  `LaunchProfile.badge`, supports `--ext-model` / `--ext-provider`); help shows
-  profile name + command.
+- Tab chip prefers the actual model badge (`store.session(withID:)`,
+  `DF`/`DP`/`CL` from `claude-session-models`); the launch profile's badge
+  (`LaunchProfile.badge`) is only the fallback. Help shows model label + profile
+  name and command.
 - Sidebar badge (`AgentTag`) uses `modelBadge`/`modelLabel` from
   `claude-session-models` (set in `SessionStore.scan` via
   `externalModelInfo()`); Swift transcript parsing is only a fallback when the
@@ -130,6 +136,15 @@ session name, prints `resume <id> (model: ...)`, then calls
   `ContentView.openInHub` also schedules refreshes at 0.8 s and 2.5 s.
 - Sidebar badge may lag until the refreshed scan; live process lookup makes it
   reflect a model switch before the first reply.
+- Relaunch / `Resume With` force-kills the old process group
+  (`ChildReaper.terminate(force: true)`) before starting the new claude on the
+  same session, so the old process cannot win the session or model. A cached
+  terminal is only reused when it was launched with the same profile; closed
+  tabs are ignored by `TerminalHostView` (`isLive`) so a disappearing view
+  cannot recreate a zombie terminal.
+- Switch diagnostics are off by default; enable with `CLAUDEHUB_DEBUG_SWITCH=1`
+  or `touch /tmp/claudehub-debug-switch` (Swift + `run-claude` log to
+  `/tmp/claudehub-switch.log`), and remove/delete to turn off.
 
 ## 4. Voice input
 
