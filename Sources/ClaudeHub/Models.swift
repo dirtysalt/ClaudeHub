@@ -36,6 +36,9 @@ struct ClaudeSession: Identifiable, Hashable {
     /// The model the assistant answered with last, e.g. `deepseek-flash` —
     /// lets the sidebar tell a DeepSeek-backed Claude session from Claude.
     var model: String? = nil
+    /// Badge and label for the model, from the claude-session-models script.
+    var modelBadge: String? = nil
+    var modelLabel: String? = nil
 
     /// The conversation as text, for searching it.
     var transcriptURL: URL? { fileURL }

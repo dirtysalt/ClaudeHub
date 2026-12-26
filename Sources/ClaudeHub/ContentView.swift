@@ -911,6 +911,13 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 if occupants.isEmpty {
                     tabs.openSession(session, profile: profile, signedIn: signedIn, launch: launch)
+                    if launch != nil {
+                        // The new process picks its model at launch; rescan soon
+                        // so the sidebar badge reflects it without waiting for
+                        // the next transcript write / window activation.
+                        store.refreshSoon(after: 0.8)
+                        store.refreshSoon(after: 2.5)
+                    }
                 } else {
                     pendingTakeover = Takeover(session: session, occupants: occupants,
                                                profile: profile, signedIn: signedIn, launch: launch)
@@ -2308,16 +2315,24 @@ private struct AgentTag: View {
     let agent: ChatAgent
     /// The model the session last answered with, when known.
     var model: String? = nil
+    /// Display badge/label from the claude-session-models script, if present.
+    var modelBadge: String? = nil
+    var modelLabel: String? = nil
 
     private var lowered: String { model?.lowercased() ?? "" }
-    private var isDeepSeek: Bool { agent == .claude && lowered.contains("deepseek") }
+    private var isDeepSeek: Bool {
+        if let modelBadge, !modelBadge.isEmpty { return modelBadge == "DF" || modelBadge == "DP" }
+        return agent == .claude && lowered.contains("deepseek")
+    }
 
     private var badge: String {
+        if let modelBadge, !modelBadge.isEmpty { return modelBadge }
         guard isDeepSeek else { return agent.badge }
         return lowered.contains("pro") ? "DP" : "DF"
     }
 
     private var name: String {
+        if let modelLabel, !modelLabel.isEmpty { return modelLabel }
         guard isDeepSeek else { return agent.name }
         return lowered.contains("pro") ? "DeepSeek Pro" : "DeepSeek Flash"
     }
@@ -2351,7 +2366,8 @@ private struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            AgentTag(agent: agent, model: session.model)
+            AgentTag(agent: agent, model: session.model,
+                     modelBadge: session.modelBadge, modelLabel: session.modelLabel)
             .frame(width: 16)
             .padding(.leading, 12)
             VStack(alignment: .leading, spacing: 2) {

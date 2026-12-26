@@ -16,10 +16,18 @@ struct LaunchProfile: Identifiable, Hashable {
     var badge: String {
         let command = command.lowercased()
         let label = name.lowercased()
-        guard command.contains("deepseek") || label.contains("deepseek") else { return "CL" }
+        let deepseekModel = command.range(
+            of: "--ext-model(?:=|\\s+)[\"']?(?:flash|pro)(?:[\"']?(?:\\s|$))",
+            options: .regularExpression) != nil
+        let deepseekProvider = command.range(
+            of: "--ext-provider(?:=|\\s+)[\"']?(?:deepseek|siliconflow|openrouter)",
+            options: .regularExpression) != nil
+        guard command.contains("deepseek") || label.contains("deepseek")
+                || deepseekModel || deepseekProvider else { return "CL" }
         // An explicit model argument wins over the profile's display name.
         for (model, badge) in [("pro", "DP"), ("flash", "DF")] {
-            let pattern = "--model(?:=|\\s+)[\"']?" + model + "(?:[\"']?(?:\\s|$))"
+            let pattern = "(?:--ext-model|--model)(?:=|\\s+)[\"']?[^\\s\"']*"
+                + model + "(?:[\"']?(?:\\s|$))"
             if command.range(of: pattern, options: .regularExpression) != nil { return badge }
         }
         // The DeepSeek wrapper defaults to Flash when --model is omitted.

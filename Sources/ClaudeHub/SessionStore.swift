@@ -12,6 +12,10 @@ final class SessionStore: ObservableObject {
 
     private let projectsRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".claude/projects")
+    /// Live session registry: a resumed process switching model rewrites its
+    /// entry here before writing anything to the transcript.
+    private let sessionsRoot = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".claude/sessions")
 
     /// Set when a refresh is asked for mid-scan: the scan in flight may have
     /// read the folder before the change, so one more runs after it.
@@ -72,7 +76,7 @@ final class SessionStore: ObservableObject {
         }
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault, callback, &context,
-            [projectsRoot.path] as CFArray,
+            [projectsRoot.path, sessionsRoot.path] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             2.0,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer)
@@ -258,7 +262,7 @@ final class SessionStore: ObservableObject {
             }
         }
 
-        return byCwd.map { cwd, sessions in
+        var projects = byCwd.map { cwd, sessions in
             ClaudeProject(
                 id: cwd,
                 name: projectName(for: cwd),
@@ -267,6 +271,46 @@ final class SessionStore: ObservableObject {
             )
         }
         .sorted { $0.lastActivity > $1.lastActivity }
+
+        // Model labels come from the user's script when it exists; editing
+        // model names or badges there needs no rebuild.
+        if let models = externalModelInfo() {
+            for projectIndex in projects.indices {
+                for sessionIndex in projects[projectIndex].sessions.indices {
+                    let id = projects[projectIndex].sessions[sessionIndex].id
+                    guard let info = models[id] else { continue }
+                    projects[projectIndex].sessions[sessionIndex].model = info.model
+                    projects[projectIndex].sessions[sessionIndex].modelBadge = info.badge
+                    projects[projectIndex].sessions[sessionIndex].modelLabel = info.label
+                }
+            }
+        }
+        return projects
+    }
+
+    /// Runs ~/.private/files/bin/claude-session-models when present. Output
+    /// lines are `id<TAB>model<TAB>badge<TAB>label`.
+    private static func externalModelInfo() -> [String: (model: String, badge: String, label: String)]? {
+        let script = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".private/files/bin/claude-session-models")
+        guard FileManager.default.isExecutableFile(atPath: script.path) else { return nil }
+        let process = Process()
+        process.executableURL = script
+        process.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        do { try process.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        var map: [String: (model: String, badge: String, label: String)] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 4 else { continue }
+            map[parts[0]] = (parts[1], parts[2], parts[3])
+        }
+        return map
     }
 
     private static func projectName(for cwd: String) -> String {
