@@ -893,6 +893,8 @@ struct ContentView: View {
             return
         }
         let ownShells = terminalManager.liveShellPIDs()
+        let startedAt = Date()
+        func elapsed() -> String { String(format: "%.2fs", Date().timeIntervalSince(startedAt)) }
         TerminalManager.switchLog("openInHub session=\(session.id.prefix(8)) title=\(session.title) profile=\(profile ?? "nil") launch=\(launch ?? "nil") signedIn=\(signedIn) existingTab=\(tabs.tab(forSessionID: session.id)?.id ?? "nil") existingProfile=\(tabs.tab(forSessionID: session.id)?.launchProfile ?? "nil") ownShells=\(ownShells.sorted())")
         // Looking for a running claude / tmux window runs subprocesses; keep
         // them off the main thread, where this is called from a view update.
@@ -900,40 +902,64 @@ struct ContentView: View {
             // Running in a tmux window (lark-bridge): end it first — two
             // claudes must not write the same transcript — then ClaudeHub
             // starts and owns the conversation like any other tab.
-            if let target = TmuxSessions.target(forSessionID: session.id) {
+            let target = TmuxSessions.target(forSessionID: session.id)
+            TerminalManager.switchLog("openInHub target=\(target?.windowID ?? "nil") elapsed=\(elapsed())")
+            if let target {
                 TmuxSessions.kill(target)
+                TerminalManager.switchLog("openInHub tmux killed elapsed=\(elapsed())")
             }
-            var occupants: [LiveClaudeSession.Occupant] = []
-            for _ in 0..<30 {
-                occupants = LiveClaudeSession.occupants(of: session.id)
-                    .filter { !LiveClaudeSession.isDescendant($0.pid, of: ownShells) }
-                if occupants.isEmpty { break }
-                usleep(100_000)
-            }
-            TerminalManager.switchLog("openInHub async done session=\(session.id.prefix(8)) occupants=\(occupants.map(\.pid))")
-            DispatchQueue.main.async {
-                if occupants.isEmpty {
-                    TerminalManager.switchLog("openInHub calling openSession session=\(session.id.prefix(8)) launch=\(launch ?? "nil")")
-                    tabs.openSession(session, profile: profile, signedIn: signedIn, launch: launch)
-                    if launch != nil {
-                        // The new process picks its model at launch; rescan soon
-                        // so the sidebar badge reflects it without waiting for
-                        // the next transcript write / window activation.
-                        store.refreshSoon(after: 0.8)
-                        store.refreshSoon(after: 2.5)
+            let remaining = LiveClaudeSession.occupants(of: session.id)
+                .filter { !LiveClaudeSession.isDescendant($0.pid, of: ownShells) }
+            TerminalManager.switchLog("openInHub occupants=\(remaining.map(\.pid)) tmux=\(target != nil) elapsed=\(elapsed())")
+            if target != nil {
+                // We already closed the tmux window, so take over without
+                // asking again: stop anything still holding the session, then
+                // resume here.
+                guard !remaining.isEmpty else {
+                    DispatchQueue.main.async { self.openTakeover(session, profile: profile, signedIn: signedIn, launch: launch) }
+                    return
+                }
+                LiveClaudeSession.stop(remaining, timeout: 2) { stopped in
+                    TerminalManager.switchLog("openInHub stopped=\(stopped) elapsed=\(elapsed())")
+                    if stopped {
+                        self.openTakeover(session, profile: profile, signedIn: signedIn, launch: launch)
+                    } else {
+                        self.takeoverError = "Claude is still running as pid \(remaining.map { String($0.pid) }.joined(separator: ", "))."
                     }
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                if remaining.isEmpty {
+                    self.openTakeover(session, profile: profile, signedIn: signedIn, launch: launch)
                 } else {
-                    pendingTakeover = Takeover(session: session, occupants: occupants,
-                                               profile: profile, signedIn: signedIn, launch: launch)
+                    // Another terminal (iTerm, Terminal): nothing was killed,
+                    // so ask right away rather than waiting for it to exit.
+                    self.pendingTakeover = Takeover(session: session, occupants: remaining,
+                                                    profile: profile, signedIn: signedIn, launch: launch)
                 }
             }
+        }
+    }
+
+    /// Opens the session after any outside process on it is gone. Main thread.
+    private func openTakeover(_ session: ClaudeSession, profile: String?,
+                              signedIn: Bool, launch: String?) {
+        TerminalManager.switchLog("openInHub calling openSession session=\(session.id.prefix(8)) launch=\(launch ?? "nil")")
+        tabs.openSession(session, profile: profile, signedIn: signedIn, launch: launch)
+        if launch != nil {
+            // The new process picks its model at launch; rescan soon so the
+            // sidebar badge reflects it without waiting for the next transcript
+            // write / window activation.
+            store.refreshSoon(after: 0.8)
+            store.refreshSoon(after: 2.5)
         }
     }
 
     private func confirmTakeover() {
         guard let request = pendingTakeover else { return }
         pendingTakeover = nil
-        LiveClaudeSession.stop(request.occupants) { stopped in
+        LiveClaudeSession.stop(request.occupants, timeout: 3) { stopped in
             if stopped {
                 tabs.openSession(request.session, profile: request.profile,
                                  signedIn: request.signedIn, launch: request.launch)

@@ -84,6 +84,11 @@ private struct TranscriptionError: Error {
     init(_ message: String) { self.message = message }
 }
 
+private enum LocalOllamaVoice {
+    static let asrModel = "frozenlab/qwen3-asr:1.7b"
+    static let polishModel = "gemma3:4b"
+}
+
 /// Apple's on-device speech recognizer, used only for the live preview while
 /// recording; the final text still comes from OpenAI's `gpt-transcribe`.
 ///
@@ -352,35 +357,53 @@ enum VoiceLiveProvider: String, CaseIterable, Identifiable {
 }
 
 enum VoiceFinalTranscribeProvider: String, CaseIterable, Identifiable {
+    case none
     case openAI
     case deepSeek
+    case ollama
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .none: return "None"
         case .openAI: return "OpenAI (gpt-transcribe)"
         case .deepSeek: return "DeepSeek ASR"
+        case .ollama: return "Local Qwen3-ASR (Ollama)"
+        }
+    }
+}
+
+enum VoiceLocalPolishProvider: String, CaseIterable, Identifiable {
+    case none
+    case gemma3
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "None"
+        case .gemma3: return "gemma3:4b"
+        }
+    }
+
+    /// Ollama model for the polish pass, nil when disabled.
+    var model: String? {
+        switch self {
+        case .none: return nil
+        case .gemma3: return "gemma3:4b"
         }
     }
 }
 
 enum VoiceDictationSettings {
     static let liveProviderKey = "voiceLiveProvider"
-    static let finalTranscribeKey = "voiceFinalTranscribe"
     static let finalProviderKey = "voiceFinalTranscribeProvider"
+    static let localPolishModelKey = "voiceLocalPolishModel"
 
     static var liveProvider: VoiceLiveProvider {
         get { VoiceLiveProvider(rawValue: UserDefaults.standard.string(forKey: liveProviderKey) ?? "") ?? .local }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: liveProviderKey) }
-    }
-
-    static var finalTranscribe: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: finalTranscribeKey) == nil { return true }
-            return UserDefaults.standard.bool(forKey: finalTranscribeKey)
-        }
-        set { UserDefaults.standard.set(newValue, forKey: finalTranscribeKey) }
     }
 
     static var finalProvider: VoiceFinalTranscribeProvider {
@@ -388,6 +411,17 @@ enum VoiceDictationSettings {
             VoiceFinalTranscribeProvider(rawValue: UserDefaults.standard.string(forKey: finalProviderKey) ?? "") ?? .openAI
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: finalProviderKey) }
+    }
+
+    static var localPolishModel: VoiceLocalPolishProvider {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: localPolishModelKey),
+               let value = VoiceLocalPolishProvider(rawValue: raw) { return value }
+            // Migrate the old boolean toggle.
+            if UserDefaults.standard.bool(forKey: "voiceLocalPolish") { return .gemma3 }
+            return .none
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: localPolishModelKey) }
     }
 }
 
@@ -651,8 +685,8 @@ final class VoiceInputModel: NSObject, ObservableObject {
         error = nil
         notice = nil
         let provider = VoiceDictationSettings.liveProvider
-        let useFinal = VoiceDictationSettings.finalTranscribe
         let finalProvider = VoiceDictationSettings.finalProvider
+        let useFinal = finalProvider != .none
         requestMicrophonePermission { [weak self] granted in
             guard let self else { return }
             guard granted else {
@@ -939,6 +973,10 @@ final class VoiceInputModel: NSObject, ObservableObject {
         let keyName: String
         let providerName: String
         switch finalProvider {
+        case .none:
+            key = nil
+            keyName = ""
+            providerName = "None"
         case .openAI:
             key = apiKey
             keyName = "OPENAI_API_KEY"
@@ -947,14 +985,26 @@ final class VoiceInputModel: NSObject, ObservableObject {
             key = deepSeekKey
             keyName = "DEEPSEEK_API_KEY"
             providerName = "DeepSeek ASR"
+        case .ollama:
+            key = nil
+            keyName = ""
+            providerName = "Qwen3-ASR (Ollama)"
         }
-        guard let key else {
+        if finalProvider != .ollama, finalProvider != .none, key == nil {
             try? FileManager.default.removeItem(at: url)
             finishWithLiveFallback(failure: "No \(keyName) found in the environment or ~/.private/files/dev.rc.")
             return
         }
+        let polishModel = VoiceDictationSettings.localPolishModel.model
 
-        let timeout = max(10, min(30, 6 + duration * 0.2))
+        let baseTimeout: TimeInterval
+        switch finalProvider {
+        case .ollama:
+            baseTimeout = max(30, min(300, 20 + duration * 0.8))
+        default:
+            baseTimeout = max(10, min(30, 6 + duration * 0.2))
+        }
+        let timeout = baseTimeout + (polishModel != nil ? 15 : 0)
         finishTimer?.invalidate()
         let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -968,12 +1018,19 @@ final class VoiceInputModel: NSObject, ObservableObject {
         transcribeTask?.cancel()
         transcribeTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let text: String
+                var text: String
                 switch finalProvider {
+                case .none:
+                    text = ""
                 case .openAI:
-                    text = try await Self.transcribe(fileAt: url, key: key)
+                    text = try await Self.transcribe(fileAt: url, key: key!)
                 case .deepSeek:
-                    text = try await Self.transcribeDeepSeek(fileAt: url, key: key)
+                    text = try await Self.transcribeDeepSeek(fileAt: url, key: key!)
+                case .ollama:
+                    text = try await Self.transcribeOllama(fileAt: url)
+                }
+                if let polishModel, !text.isEmpty {
+                    text = await Self.polishText(text, model: polishModel)
                 }
                 try? FileManager.default.removeItem(at: url)
                 await MainActor.run {
@@ -1294,6 +1351,225 @@ final class VoiceInputModel: NSObject, ObservableObject {
             }
         }
         throw TranscriptionError(lastError?.localizedDescription ?? "DeepSeek ASR failed.")
+    }
+
+    // MARK: - Local Qwen3-ASR via Ollama
+
+    nonisolated private static func transcribeOllama(fileAt url: URL) async throws -> String {
+        let samples24 = try readPCM24k(from: url)
+        let samples16 = resample24kTo16k(samples24)
+        guard !samples16.isEmpty else { throw TranscriptionError("The recording was empty.") }
+        var pieces: [String] = []
+        for chunk in splitASRChunks(samples16) {
+            let wav = makeWAV16k(samples: chunk)
+            let raw = try await ollamaASROnce(wavData: wav)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { pieces.append(trimmed) }
+        }
+        let raw = joinTranscriptionPieces(pieces)
+        guard !raw.isEmpty else { throw TranscriptionError("Qwen3-ASR returned no text.") }
+        return raw
+    }
+
+    /// Runs the optional local correction pass. Works for any final provider;
+    /// if Ollama/the model is unavailable, or the model rewrites too much, the
+    /// original transcript is kept.
+    nonisolated private static func polishText(_ raw: String, model: String) async -> String {
+        guard let cleaned = try? await ollamaPolish(raw, model: model) else { return raw }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count >= max(1, raw.count / 2),
+              trimmed.count <= raw.count * 2 else { return raw }
+        return trimmed
+    }
+
+    nonisolated private static func readPCM24k(from url: URL) throws -> [Int16] {
+        let data = try Data(contentsOf: url)
+        guard data.count > 44 else { throw TranscriptionError("The recording was empty.") }
+        let pcm = data.subdata(in: 44..<data.count)
+        let count = pcm.count / 2
+        guard count > 0 else { throw TranscriptionError("The recording was empty.") }
+        var samples = [Int16](repeating: 0, count: count)
+        _ = samples.withUnsafeMutableBytes { pcm.copyBytes(to: $0) }
+        return samples
+    }
+
+    /// Linear interpolation from the writer's 24 kHz mono 16-bit PCM to the
+    /// 16 kHz mono WAV Qwen3-ASR expects.
+    nonisolated private static func resample24kTo16k(_ input: [Int16]) -> [Int16] {
+        guard !input.isEmpty else { return [] }
+        let count = Int(Double(input.count) * 16000.0 / 24000.0)
+        guard count > 0 else { return [] }
+        var output = [Int16](repeating: 0, count: count)
+        for i in 0..<count {
+            let pos = Double(i) * 1.5
+            let idx = Int(pos)
+            let frac = pos - Double(idx)
+            let a = Double(input[min(idx, input.count - 1)])
+            let b = Double(input[min(idx + 1, input.count - 1)])
+            let value = Int((a + (b - a) * frac).rounded())
+            output[i] = Int16(max(Int(Int16.min), min(Int(Int16.max), value)))
+        }
+        return output
+    }
+
+    /// Split long recordings around pauses. Qwen3-ASR is accurate up to about
+    /// a minute per request but degrades on very long clips.
+    nonisolated private static func splitASRChunks(_ samples: [Int16],
+                                                  sampleRate: Int = 16000) -> [[Int16]] {
+        let maxSeconds = 45
+        let minSeconds = 20
+        let maxLen = maxSeconds * sampleRate
+        guard samples.count > maxLen else { return [samples] }
+        let minLen = minSeconds * sampleRate
+        let window = sampleRate / 10
+        var chunks: [[Int16]] = []
+        var start = 0
+        while start < samples.count {
+            let remaining = samples.count - start
+            if remaining <= maxLen { chunks.append(Array(samples[start..<samples.count])); break }
+            var bestEnd = start + maxLen
+            var bestEnergy = Int64.max
+            var end = start + maxLen
+            while end >= start + minLen {
+                let from = end - window
+                var sum: Int64 = 0
+                var i = from
+                while i < end {
+                    let v = Int64(samples[i])
+                    sum += v * v
+                    i += 1
+                }
+                if sum < bestEnergy {
+                    bestEnergy = sum
+                    bestEnd = end
+                }
+                // Quiet enough to be a pause between words.
+                if bestEnergy < Int64(window) * 300 * 300 { break }
+                end -= window
+            }
+            chunks.append(Array(samples[start..<bestEnd]))
+            start = bestEnd
+        }
+        return chunks
+    }
+
+    nonisolated private static func makeWAV16k(samples: [Int16]) -> Data {
+        var data = Data(capacity: 44 + samples.count * 2)
+        func append(_ string: String) { data.append(contentsOf: Array(string.utf8)) }
+        func uint32(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        func uint16(_ value: UInt16) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        let bytes = samples.count * 2
+        append("RIFF")
+        uint32(36 + UInt32(min(bytes, Int(UInt32.max) - 36)))
+        append("WAVE")
+        append("fmt ")
+        uint32(16)
+        uint16(1)
+        uint16(1)
+        uint32(16000)
+        uint32(16000 * 2)
+        uint16(2)
+        uint16(16)
+        append("data")
+        uint32(UInt32(min(bytes, Int(UInt32.max) - 36)))
+        samples.withUnsafeBytes { data.append(contentsOf: $0) }
+        return data
+    }
+
+    nonisolated private static func ollamaASROnce(wavData: Data) async throws -> String {
+        let content = try await ollamaChat(model: LocalOllamaVoice.asrModel,
+                                           content: "",
+                                           audio: wavData,
+                                           timeout: 120)
+        if let range = content.range(of: "<asr_text>") {
+            return String(content[range.upperBound...])
+        }
+        return content
+    }
+
+    nonisolated private static func ollamaPolish(_ raw: String, model: String) async throws -> String {
+        let prompt = """
+        You clean up speech-to-text output for a developer's terminal dictation. \
+        The text may be Chinese, English, or mixed. Fix obvious ASR errors, \
+        punctuation, capitalization, spacing, and misrecognized technical terms \
+        when the intended term is clear from context (for example: CloudHub -> \
+        ClaudeHub, Quin A S R -> Qwen ASR, Polaris -> pull request, Swift with -> \
+        swift build, Gemini -> Gemma, Ollama, GitHub, tmux, Lark, JSON). If the \
+        dictation is clearly about ClaudeHub/Ollama/voice input, use that context \
+        to repair garbled terms, but never add new content, rephrase, translate, \
+        summarize, or answer the text. Keep the speaker's wording and order. If a \
+        term is genuinely ambiguous, leave it unchanged. Return only the cleaned \
+        text:
+
+        \(raw)
+        """
+        let response = try await ollamaChat(model: model,
+                                            content: prompt,
+                                            audio: nil,
+                                            timeout: 90)
+        // Some models wrap the whole answer in quotes or a code fence.
+        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), let range = text.range(of: "\n") {
+            text = String(text[range.upperBound...])
+            if text.hasSuffix("```") { text = String(text.dropLast(3)) }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    nonisolated private static func ollamaChat(model: String, content: String,
+                                              audio: Data?, timeout: TimeInterval) async throws -> String {
+        var message: [String: Any] = ["role": "user", "content": content]
+        if let audio { message["images"] = [audio.base64EncodedString()] }
+        let payload: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "messages": [message],
+            "options": ["temperature": 0],
+        ]
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:11434/api/chat")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        request.timeoutInterval = timeout
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout + 30
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw TranscriptionError("Ollama returned no response.")
+            }
+            guard http.statusCode == 200 else {
+                var detail = String(data: data, encoding: .utf8) ?? ""
+                if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let error = object["error"] as? String {
+                    detail = error
+                }
+                if detail.contains("not found") {
+                    let pull = model == LocalOllamaVoice.asrModel ? LocalOllamaVoice.asrModel : LocalOllamaVoice.polishModel
+                    detail += " (run: ollama pull \(pull))"
+                }
+                throw TranscriptionError("Ollama \(model) failed (\(http.statusCode)): \(detail.prefix(200))")
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let message = object["message"] as? [String: Any],
+                  let content = message["content"] as? String else {
+                throw TranscriptionError("Ollama \(model) returned an unexpected response.")
+            }
+            return content
+        } catch let error as TranscriptionError {
+            throw error
+        } catch {
+            throw TranscriptionError("Ollama \(model) failed: \(error.localizedDescription). Is Ollama running?")
+        }
     }
 }
 

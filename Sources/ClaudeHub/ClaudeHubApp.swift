@@ -127,8 +127,8 @@ struct ClaudeHubApp: App {
     @AppStorage(LightTerminalScheme.key) private var lightScheme = LightTerminalScheme.white.rawValue
     @AppStorage(QuotaCommandStore.refreshIntervalKey) private var quotaRefreshInterval = 5
     @AppStorage(VoiceDictationSettings.liveProviderKey) private var voiceLiveProvider = VoiceLiveProvider.local.rawValue
-    @AppStorage(VoiceDictationSettings.finalTranscribeKey) private var voiceFinalTranscribe = true
     @AppStorage(VoiceDictationSettings.finalProviderKey) private var voiceFinalProvider = VoiceFinalTranscribeProvider.openAI.rawValue
+    @AppStorage(VoiceDictationSettings.localPolishModelKey) private var voiceLocalPolishModel = VoiceLocalPolishProvider.none.rawValue
 
     init() {
         AppAppearance.apply(UserDefaults.standard.string(forKey: AppAppearance.key)
@@ -251,13 +251,17 @@ struct ClaudeHubApp: App {
                         Text(provider.title).tag(provider.rawValue)
                     }
                 }
-                Toggle("Final transcribe pass", isOn: $voiceFinalTranscribe)
-                Picker("Final transcribe model", selection: $voiceFinalProvider) {
+                Picker("Transcribe model", selection: $voiceFinalProvider) {
                     ForEach(VoiceFinalTranscribeProvider.allCases) { provider in
                         Text(provider.title).tag(provider.rawValue)
                     }
                 }
-                .disabled(!voiceFinalTranscribe)
+                Picker("Polish transcribe", selection: $voiceLocalPolishModel) {
+                    ForEach(VoiceLocalPolishProvider.allCases) { provider in
+                        Text(provider.title).tag(provider.rawValue)
+                    }
+                }
+                .disabled(voiceFinalProvider == VoiceFinalTranscribeProvider.none.rawValue)
                 Button("Toggle Terminal") {
                     NotificationCenter.default.post(name: .toggleTerminalPanel, object: nil)
                 }

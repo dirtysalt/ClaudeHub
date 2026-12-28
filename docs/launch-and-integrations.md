@@ -149,8 +149,12 @@ session name, prints `resume <id> (model: ...)`, then calls
 ## 4. Voice input
 
 Settings under `Claude` menu: **Live text** (`Local (macOS)` or
-`OpenAI Realtime (gpt-realtime-whisper)`), **Final transcribe pass** toggle, and
-**Final transcribe model** (`OpenAI (gpt-transcribe)` or `DeepSeek ASR`).
+`OpenAI Realtime (gpt-realtime-whisper)`) and **Transcribe model**
+(`None`, `OpenAI (gpt-transcribe)`, `DeepSeek ASR`, or
+`Local Qwen3-ASR (Ollama)`). `None` skips the final pass. A separate **Polish transcribe** picker
+(`None` or `gemma3:4b`) optionally runs a strict correction/formatting pass
+with local Ollama for any final provider (OpenAI, DeepSeek, or Qwen3-ASR);
+if Ollama/the model is unavailable, the raw transcript is kept.
 
 - Trigger: `⌃⌘M` globally (Carbon hot key), double-tap `Fn` (needs
   Accessibility), toolbar mic, or floating mark at the focused terminal's
@@ -167,6 +171,14 @@ Settings under `Claude` menu: **Live text** (`Local (macOS)` or
     language (auto zh/en), 3 network/5xx retries.
   - DeepSeek: `POST https://api.deepseek.com/v1/tools/asr`, multipart `file`,
     auto language, 120 s / 8 MiB limit — WAV is split at 110 s chunks and joined.
+  - Local Ollama: resamples the take to 16 kHz mono WAV, splits long audio
+    around pauses into <=45 s chunks, sends each to Ollama `/api/chat`
+    (`frozenlab/qwen3-asr:1.7b`, audio in `images`) and strips the
+    `language ...<asr_text>` prefix.
+  - Polish (any final provider): sends the final text to Ollama `gemma3:4b`
+    with a strict "fix obvious ASR errors only" prompt.
+    Requires Ollama running and `ollama pull frozenlab/qwen3-asr:1.7b`
+    (plus `gemma3:4b` for polish).
   - Keys: `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` read from env or `~/.shrc`/`dev.rc`.
 - Delivery: text goes into the focused terminal prompt (ClaudeHub) or pasted
   into the frontmost app via clipboard + synthetic `⌘V` (needs Accessibility;
