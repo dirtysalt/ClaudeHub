@@ -201,11 +201,8 @@ final class TabsModel: ObservableObject {
             // command picked for it. Relaunch even when the profile name is
             // unchanged — its command may have been edited, or the process
             // may still be running with another model from before.
-            if let open = tab(forSessionID: session.id),
-               let index = tabs.firstIndex(where: { $0.id == open.id }) {
-                tabs[index].launchProfile = launch
-                TerminalManager.shared.relaunch(tabs[index])
-                return show(open.id)
+            if let open = tab(forSessionID: session.id) {
+                return resume(tabID: open.id, with: launch)
             }
             TerminalManager.switchLog("openSession launch=\(launch) no existing tab, appending new tab")
         }
@@ -236,6 +233,19 @@ final class TabsModel: ObservableObject {
             // (Auto = run-claude); only an explicit Resume With sets a profile.
             launchProfile: launch ?? LaunchProfiles.autoProfileName
         ))
+    }
+
+    /// Restarts the conversation in this tab, in place, with the launch
+    /// profile picked for it.
+    func resume(tabID: String, with launch: String) {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }),
+              tabs[index].isConversation else { return }
+        if let sessionID = tabs[index].sessionID {
+            LaunchProfiles.remember(launch, for: sessionID)
+        }
+        tabs[index].launchProfile = launch
+        TerminalManager.shared.relaunch(tabs[index])
+        show(tabID)
     }
 
     /// ⌘N: a fresh Claude session in `cwd` (the current folder by default).

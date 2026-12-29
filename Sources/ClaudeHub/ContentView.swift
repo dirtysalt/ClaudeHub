@@ -1599,6 +1599,13 @@ private struct TabStrip: View {
                             restart: {
                                 terminalManager.relaunch(tab)
                             },
+                            resumeWith: { launch in
+                                tabs.resume(tabID: tab.id, with: launch)
+                                // Same as Resume With in the sidebar: pick up
+                                // the new model's badge soon after launch.
+                                store.refreshSoon(after: 0.8)
+                                store.refreshSoon(after: 2.5)
+                            },
                             close: { tabs.close(tab.id) },
                             modelBadge: tab.sessionID.flatMap { store.session(withID: $0)?.modelBadge },
                             modelLabel: tab.sessionID.flatMap { store.session(withID: $0)?.modelLabel }
@@ -1920,6 +1927,8 @@ private struct TabChip: View {
     let splitOff: () -> Void
     let canSplit: Bool
     let restart: () -> Void
+    /// Restarts this conversation in place with the named launch profile.
+    let resumeWith: (String) -> Void
     let close: () -> Void
     /// Actual model from the external script; the launch profile is fallback.
     var modelBadge: String? = nil
@@ -1988,6 +1997,13 @@ private struct TabChip: View {
             Text(fellBackFrom.map { "Wanted \($0) — running on the signed-in account" } ?? runsAs)
             if tab.isConversation, let launch = LaunchProfiles.resolve(tab.launchProfile) {
                 Text("Launch command: \(launch.name)")
+            }
+            if tab.isConversation, LaunchProfiles.all.count > 1 {
+                Menu("Resume With") {
+                    ForEach(LaunchProfiles.all) { profile in
+                        Button(profile.name) { resumeWith(profile.name) }
+                    }
+                }
             }
             Button(tab.isConversation
                    ? "Restart as \(accountLabel)"

@@ -32,7 +32,9 @@ Semantics:
     and uses the matching provider/model;
   - an explicit profile (`Resume With → ...`) passes `--ext-model`/`--ext-provider`
     and overrides the historical model, so it can switch DeepSeek ↔ Claude. On
-    an already-open tab, `Resume With` relaunches the tab.
+    an already-open tab, `Resume With` relaunches the tab. It is in the
+    right-click menu of both the sidebar row and the tab itself; from the tab it
+    restarts that exact tab in place (`TabsModel.resume(tabID:with:)`).
 - Only these two moments switch the model: resuming in ClaudeHub and taking over
   a tmux session (same `openSession` -> `run-claude --resume` path).
 - `Claude → Launch With` only changes the default for new sessions; it does not
