@@ -1378,7 +1378,7 @@ final class VoiceInputModel: NSObject, ObservableObject {
         guard let cleaned = try? await ollamaPolish(raw, model: model) else { return raw }
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              trimmed.count >= max(1, raw.count / 2),
+              trimmed.count >= max(1, raw.count / 3),
               trimmed.count <= raw.count * 2 else { return raw }
         return trimmed
     }
@@ -1498,15 +1498,18 @@ final class VoiceInputModel: NSObject, ObservableObject {
         The text may be Chinese, English, or mixed. Fix obvious ASR errors, \
         punctuation, capitalization, spacing, and misrecognized technical terms \
         when the intended term is clear from context (for example: CloudHub -> \
-        ClaudeHub, Quin A S R -> Qwen ASR, Polaris -> pull request, Swift with -> \
-        swift build, Gemini -> Gemma, Ollama, GitHub, tmux, Lark, JSON). If the \
-        dictation is clearly about ClaudeHub/Ollama/voice input, use that context \
-        to repair garbled terms, but never add new content, rephrase, translate, \
-        summarize, or answer the text. Keep the speaker's wording and order. If a \
-        term is genuinely ambiguous, leave it unchanged. Return only the cleaned \
-        text:
+        ClaudeHub, Quin A S R -> Qwen ASR, Swift with -> swift build, Gemini -> \
+        Gemma; useful vocabulary: Ollama, GitHub, pull request, tmux, Lark, \
+        JSON). Remove filler words (嗯、啊、那个、就是说) and repeated or \
+        stuttered phrases, keeping each point once. Keep all substantive points, \
+        the speaker's original language, wording, and order. Do not translate, \
+        summarize away content, add content, or answer the text. If a term is \
+        ambiguous, leave it unchanged. Return only the cleaned text.
 
-        \(raw)
+        Input: 嗯，那个，这个比较麻烦，这个比较麻烦，这个的确比较麻烦。
+        Output: 这个比较麻烦，这个的确比较麻烦。
+
+        Input: \(raw)
         """
         let response = try await ollamaChat(model: model,
                                             content: prompt,

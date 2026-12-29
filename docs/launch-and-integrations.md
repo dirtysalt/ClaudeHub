@@ -176,7 +176,8 @@ if Ollama/the model is unavailable, the raw transcript is kept.
     (`frozenlab/qwen3-asr:1.7b`, audio in `images`) and strips the
     `language ...<asr_text>` prefix.
   - Polish (any final provider): sends the final text to Ollama `gemma3:4b`
-    with a strict "fix obvious ASR errors only" prompt.
+    to fix ASR errors/terms and remove filler/repeated phrases while preserving
+    meaning and language.
     Requires Ollama running and `ollama pull frozenlab/qwen3-asr:1.7b`
     (plus `gemma3:4b` for polish).
   - Keys: `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` read from env or `~/.shrc`/`dev.rc`.
