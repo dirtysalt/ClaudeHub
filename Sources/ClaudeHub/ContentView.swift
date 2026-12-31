@@ -349,6 +349,7 @@ struct ContentView: View {
                 .toolbar { detailToolbar }
         }
         .onAppear {
+            ControlServer.shared.update(tabs: tabs)
             store.refresh()
             accounts.refresh()
             // Loads the saved tokens (one keychain panel at most, off the main

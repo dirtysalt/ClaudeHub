@@ -234,6 +234,35 @@ Repo: `~/repo/lark-coding-agent-bridge`; scripts: `~/.private/files/skills/lark-
   cwd, name); Claude Code may write it ~15 s after launch, which is why
   `claude-session-models` also scans `ps` command lines.
 
+### ClaudeHub control socket
+
+Lets lark-bridge deliver a Feishu message as the user's own input (transcript
+`origin: human`) to a session in an embedded terminal, where tmux cannot reach.
+Code: `ControlServer.swift`, `TerminalManager.submitMessage`.
+
+- **Off by default**: `Claude → Accept Input from Other Apps (lark-bridge)`
+  (`controlSocketEnabled`). Any process of this user, other Claude sessions
+  included, can then send messages a session cannot tell from the user's.
+- `~/.claude-hub/control.sock` (folder 0700, socket 0600, same uid only;
+  `CLAUDEHUB_CONTROL_SOCKET` overrides). One JSON object per line each way; `id`
+  is echoed.
+- `{"id":1,"method":"list"}` -> `sessions: [{sessionId, tabId, title, cwd, activity}]`
+- `{"id":2,"method":"inject","params":{"sessionId":"<uuid>","text":"..."}}` ->
+  `{"ok":true,"submitted":true,"queued":bool,"tabId"}` (`queued`: Claude was
+  working, and takes it up when it can) or `{"ok":false,"retryable":bool,"reason"}`:
+
+| reason | retryable | meaning |
+|---|---|---|
+| `prompt-not-empty` | yes | user's draft, or a permission question / menu |
+| `no-prompt`, `busy` | yes | still starting / another message going in |
+| `no-tab`, `not-running`, `dead` | no | nothing to type into: use another route |
+| `not-echoed`, `not-submitted` | no | text may be left in the prompt or sent: do **not** resend |
+| `empty`, `bad-request`, `unknown-method` | no | caller's mistake |
+
+- Return is pressed only after the text shows in the prompt, so it cannot answer
+  a permission question that pops up. Claude Code's grey suggestion counts as empty.
+- Long text (dozens of lines) reaches Claude wrapped as pasted content.
+
 ## 6. Quota display
 
 - Sidebar rows come from `run-claude-quota --json`, `run-codex-quota --json`,

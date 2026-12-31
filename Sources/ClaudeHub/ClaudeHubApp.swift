@@ -128,6 +128,7 @@ struct ClaudeHubApp: App {
     @AppStorage(QuotaCommandStore.refreshIntervalKey) private var quotaRefreshInterval = 5
     @AppStorage(VoiceDictationSettings.liveProviderKey) private var voiceLiveProvider = VoiceLiveProvider.local.rawValue
     @AppStorage(VoiceDictationSettings.finalProviderKey) private var voiceFinalProvider = VoiceFinalTranscribeProvider.openAI.rawValue
+    @AppStorage(ControlServer.enabledKey) private var controlSocket = false
     @AppStorage(VoiceDictationSettings.localPolishModelKey) private var voiceLocalPolishModel = VoiceLocalPolishProvider.none.rawValue
 
     init() {
@@ -291,6 +292,8 @@ struct ClaudeHubApp: App {
                     }
                 }
                 Button("Edit Launch Commands…") { LaunchProfiles.prompt() }
+                Toggle("Accept Input from Other Apps (lark-bridge)", isOn: $controlSocket)
+                    .onChange(of: controlSocket) { _, _ in ControlServer.shared.update() }
 
                 Divider()
 

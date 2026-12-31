@@ -1072,6 +1072,123 @@ final class TerminalManager: NSObject, ObservableObject {
         return submit
     }
 
+    // MARK: - Messages from other apps
+
+    enum MessageResult {
+        /// `queued`: Claude was working and takes it up when it can.
+        case submitted(queued: Bool)
+        case refused(reason: String, retryable: Bool)
+    }
+
+    /// Tabs with a message on its way in; a second one waits its turn.
+    private var submitting: Set<String> = []
+
+    /// Sends `text` as a message in this tab, the way typing it would.
+    ///
+    /// Only into an empty prompt, and Return is pressed only once the text is
+    /// seen on it: a permission question can come up at any moment, and a
+    /// Return sent blindly would answer it. Working is no obstacle — Claude
+    /// Code queues what is sent meanwhile. Leaves the keyboard focus alone.
+    func submitMessage(_ text: String, to tabID: String, done: @escaping (MessageResult) -> Void) {
+        // Control characters could end the paste early and act as keys.
+        let clean = String(String.UnicodeScalarView(
+            text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars.filter {
+                $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control
+            })).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return done(.refused(reason: "empty", retryable: false)) }
+        if deadTabs.contains(tabID) { return done(.refused(reason: "dead", retryable: false)) }
+        guard let view = terminals[tabID] else {
+            return done(.refused(reason: "not-running", retryable: false))
+        }
+        guard !submitting.contains(tabID), pendingRestores[tabID] == nil else {
+            return done(.refused(reason: "busy", retryable: true))
+        }
+        // Scrolled back, the prompt is not among the rows we read.
+        if view.canScroll { view.scroll(toPosition: 1) }
+        let screen = Self.visibleText(of: view)
+        guard Self.promptLine(screen) != nil else {
+            return done(.refused(reason: "no-prompt", retryable: true))
+        }
+        guard Self.nothingTyped(in: view) else {
+            return done(.refused(reason: "prompt-not-empty", retryable: true))
+        }
+        let queued = Self.classify(screen) == .busy
+        submitting.insert(tabID)
+        let finish: (MessageResult) -> Void = { [weak self] result in
+            self?.submitting.remove(tabID)
+            done(result)
+        }
+        Self.paste(clean, into: view)
+        Self.poll(for: 3, until: { Self.prompt(of: view, shows: clean) }) { landed in
+            guard landed else { return finish(.refused(reason: "not-echoed", retryable: false)) }
+            view.send(txt: "\r")
+            Self.poll(for: 3, until: { !Self.prompt(of: view, shows: clean) }) { sent in
+                finish(sent ? .submitted(queued: queued)
+                            : .refused(reason: "not-submitted", retryable: false))
+            }
+        }
+    }
+
+    private static func poll(for seconds: TimeInterval, until condition: @escaping () -> Bool,
+                             then: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(seconds)
+        func check() {
+            if condition() { return then(true) }
+            if Date() > deadline { return then(false) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: check)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: check)
+    }
+
+    /// Whether the prompt holds nothing of the user's: empty, or only the
+    /// suggestion Claude Code writes there in grey. Typed text is in the
+    /// default colour.
+    private static func nothingTyped(in view: LocalProcessTerminalView) -> Bool {
+        guard let draft = draft(of: view) else { return true }
+        // "❯ 1. Yes": a menu, whatever its colours.
+        if draft.range(of: "^\\d+\\.", options: .regularExpression) != nil { return false }
+        let terminal = view.getTerminal()
+        guard let row = (0..<terminal.rows).last(where: { row in
+            terminal.getLine(row: row).map {
+                isPromptRow(readable($0.translateToString(trimRight: false)))
+            } ?? false
+        }), let line = terminal.getLine(row: row) else { return false }
+        var pastCaret = false, atStart = true, sawGrey = false
+        for column in 0..<terminal.cols {
+            let cell = line[column]
+            let character = cell.getCharacter()
+            if !pastCaret {
+                pastCaret = character == "\u{276F}" || character == ">"
+                continue
+            }
+            if character == " " || character == "\0" || character == "\u{A0}" || character == "\u{2502}" { continue }
+            let style = cell.attribute.style
+            // The block cursor sits on the suggestion's first letter.
+            if style.contains(.dim) || isGrey(cell.attribute.fg) { sawGrey = true } else if !(atStart && style.contains(.inverse)) { return false }
+            atStart = false
+        }
+        return sawGrey
+    }
+
+    private static func isGrey(_ color: Attribute.Color) -> Bool {
+        guard case .trueColor(let red, let green, let blue) = color else { return false }
+        return red == green && green == blue && (60...190).contains(red)
+    }
+
+    /// Whether `text` is what the prompt holds now, by its first few letters —
+    /// wrapping and spacing differ on screen — or as a paste placeholder.
+    private static func prompt(of view: LocalProcessTerminalView, shows text: String) -> Bool {
+        guard let draft = draft(of: view) else { return false }
+        if draft.contains("[Pasted text") { return true }
+        let letters: (String) -> String = { String($0.filter { $0.isLetter || $0.isNumber }) }
+        let wanted = letters(text).prefix(12)
+        // Nothing to go by but symbols: anything that is not a menu will do.
+        guard !wanted.isEmpty else {
+            return draft.range(of: "^\\d+\\.", options: .regularExpression) == nil
+        }
+        return letters(draft).hasPrefix(wanted)
+    }
+
     /// Replaces previously inserted dictation text in the prompt: one
     /// backspace per character, then the new text, in a single write so the
     /// order is kept. Only single-line text can be replaced this way.
